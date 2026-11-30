@@ -8,15 +8,28 @@ import org.json.JSONObject;
 public final class MediaItem {
   public final Uri uri;
   public final String name, mime, key;
-  public final long modified, size;
+  public final long modified, size, mediaTimestamp;
   public final boolean video, saved;
 
   public MediaItem(
       Uri uri, String name, String mime, long modified, long size, String key, boolean saved) {
+    this(uri, name, mime, modified, size, key, saved, saved ? 0 : modified);
+  }
+
+  MediaItem(
+      Uri uri,
+      String name,
+      String mime,
+      long modified,
+      long size,
+      String key,
+      boolean saved,
+      long mediaTimestamp) {
     this.uri = uri;
     this.name = name;
     this.mime = mime;
     this.modified = modified;
+    this.mediaTimestamp = mediaTimestamp;
     this.size = size;
     this.key = key;
     this.video = mime.startsWith("video/");
@@ -29,19 +42,23 @@ public final class MediaItem {
         .put("name", name)
         .put("mime", mime)
         .put("modified", modified)
+        .put("media_timestamp", mediaTimestamp)
         .put("size", size)
         .put("key", key)
         .put("saved", saved);
   }
 
   static MediaItem fromJson(JSONObject j) throws JSONException {
+    long modified = j.getLong("modified");
+    boolean saved = j.getBoolean("saved");
     return new MediaItem(
         Uri.parse(j.getString("uri")),
         j.getString("name"),
         j.getString("mime"),
-        j.getLong("modified"),
+        modified,
         j.getLong("size"),
         j.getString("key"),
-        j.getBoolean("saved"));
+        saved,
+        j.optLong("media_timestamp", saved ? 0 : modified));
   }
 }

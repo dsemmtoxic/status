@@ -7,6 +7,7 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 
 /** Small, consistent stroke icons. No icon font or network resources. */
@@ -40,6 +41,7 @@ final class Icons extends Drawable {
       c.translate(24, 0);
       c.scale(-1, 1);
     }
+    p.setStrokeWidth(1.8f);
     p.setStyle(Paint.Style.STROKE);
     switch (name) {
       case "brand":
@@ -75,9 +77,34 @@ final class Icons extends Drawable {
       case "check":
         line(c, 5, 12, 10, 17, 19, 7);
         break;
+      case "select":
+        c.drawRoundRect(6, 6, 21, 21, 3, 3, p);
+        c.drawPath(selectionOutline(), p);
+        line(c, 9.5f, 13.5f, 12.5f, 16.5f, 17.5f, 11.5f);
+        break;
       case "refresh":
         c.drawArc(new RectF(4, 4, 20, 20), 45, 285, false, p);
         line(c, 20, 4, 20, 10, 14, 10);
+        break;
+      case "chat":
+        Path bubble = new Path();
+        bubble.moveTo(7, 18);
+        bubble.lineTo(3, 21);
+        bubble.lineTo(4, 15);
+        bubble.cubicTo(1, 8, 6, 3, 12, 3);
+        bubble.cubicTo(18, 3, 21, 7, 21, 12);
+        bubble.cubicTo(21, 18, 14, 22, 7, 18);
+        c.drawPath(bubble, p);
+        line(c, 8, 10, 16, 10);
+        line(c, 8, 14, 13, 14);
+        break;
+      case "rewind":
+      case "forward":
+        drawSkip(c, "rewind".equals(name));
+        break;
+      case "replay":
+        c.drawArc(new RectF(4, 4, 20, 20), -140, 305, false, p);
+        line(c, 3, 3, 3, 9, 9, 9);
         break;
       case "folder":
         line(c, 3, 8, 3, 5, 9, 5, 11, 8, 21, 8, 21, 20, 3, 20, 3, 8);
@@ -113,24 +140,34 @@ final class Icons extends Drawable {
         c.drawCircle(19, 19, 2.5f, p);
         break;
       case "trash":
-        line(c, 4, 6, 20, 6);
-        line(c, 7, 6, 8, 21, 16, 21, 17, 6);
-        line(c, 9, 6, 9, 3, 15, 3, 15, 6);
-        line(c, 10, 10, 10, 17);
-        line(c, 14, 10, 14, 17);
+        drawTrash(c);
         break;
       case "play":
         p.setStyle(Paint.Style.FILL);
         Path t = new Path();
-        t.moveTo(8, 5);
-        t.lineTo(20, 12);
-        t.lineTo(8, 19);
+        t.moveTo(7, 6);
+        t.quadTo(7, 4.5f, 8.3f, 5.2f);
+        t.lineTo(18.8f, 11);
+        t.quadTo(20.4f, 12, 18.8f, 13);
+        t.lineTo(8.3f, 18.8f);
+        t.quadTo(7, 19.5f, 7, 18);
         t.close();
         c.drawPath(t, p);
         break;
       case "pause":
-        line(c, 9, 5, 9, 19);
-        line(c, 16, 5, 16, 19);
+        p.setStyle(Paint.Style.FILL);
+        c.drawRoundRect(6.4f, 4.8f, 10.6f, 19.2f, 1.3f, 1.3f, p);
+        c.drawRoundRect(13.4f, 4.8f, 17.6f, 19.2f, 1.3f, 1.3f, p);
+        break;
+      case "moon":
+        Path moon = new Path();
+        moon.moveTo(20.9f, 14.2f);
+        moon.cubicTo(14.6f, 15.8f, 8.5f, 9.9f, 10.5f, 3.2f);
+        moon.cubicTo(6.5f, 4, 3.4f, 7.6f, 3.4f, 12);
+        moon.cubicTo(3.4f, 17, 7.5f, 21, 12.4f, 21);
+        moon.cubicTo(16.5f, 21, 19.9f, 18.3f, 20.9f, 14.2f);
+        moon.close();
+        c.drawPath(moon, p);
         break;
       case "sun":
         c.drawCircle(12, 12, 4, p);
@@ -145,8 +182,8 @@ final class Icons extends Drawable {
         }
         break;
       case "volume":
-        line(c, 3, 9, 7, 9, 12, 4, 12, 20, 7, 15, 3, 15, 3, 9);
-        c.drawArc(new RectF(10, 5, 23, 19), -65, 130, false, p);
+      case "muted":
+        drawVolume(c, "muted".equals(name));
         break;
       case "lock":
         c.drawRoundRect(5, 10, 19, 21, 3, 3, p);
@@ -165,6 +202,83 @@ final class Icons extends Drawable {
         break;
     }
     c.restoreToCount(save);
+  }
+
+  private Path selectionOutline() {
+    Path path = new Path();
+    path.moveTo(3, 16);
+    path.lineTo(3, 6);
+    path.quadTo(3, 3, 6, 3);
+    path.lineTo(16, 3);
+    return path;
+  }
+
+  private void drawTrash(Canvas c) {
+    p.setStrokeWidth(1.9f);
+    line(c, 3.6f, 6.6f, 20.4f, 6.6f);
+    Path lid = new Path();
+    lid.moveTo(9, 6.6f);
+    lid.lineTo(9, 4.6f);
+    lid.quadTo(9, 3, 10.5f, 3);
+    lid.lineTo(13.5f, 3);
+    lid.quadTo(15, 3, 15, 4.6f);
+    lid.lineTo(15, 6.6f);
+    c.drawPath(lid, p);
+    Path bin = new Path();
+    bin.moveTo(6, 6.6f);
+    bin.lineTo(7, 18.4f);
+    bin.quadTo(7.2f, 21, 9.4f, 21);
+    bin.lineTo(14.6f, 21);
+    bin.quadTo(16.8f, 21, 17, 18.4f);
+    bin.lineTo(18, 6.6f);
+    c.drawPath(bin, p);
+    line(c, 10.2f, 10.5f, 10.6f, 16.9f);
+    line(c, 13.8f, 10.5f, 13.4f, 16.9f);
+  }
+
+  private void drawSkip(Canvas c, boolean reverse) {
+    int saved = c.save();
+    if (reverse) c.scale(-1, 1, 12, 12);
+    p.setStrokeWidth(2.15f);
+    c.drawArc(new RectF(3.5f, 5.5f, 20.5f, 22.5f), 1, 278, false, p);
+    p.setStyle(Paint.Style.FILL);
+    Path arrow = new Path();
+    arrow.moveTo(12, 1.2f);
+    arrow.quadTo(11.2f, .7f, 11.2f, 1.8f);
+    arrow.lineTo(11.2f, 9.5f);
+    arrow.quadTo(11.2f, 10.6f, 12, 10);
+    arrow.lineTo(16.8f, 6.1f);
+    arrow.quadTo(17.5f, 5.5f, 16.8f, 4.9f);
+    arrow.close();
+    c.drawPath(arrow, p);
+    c.restoreToCount(saved);
+    p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    p.setTextAlign(Paint.Align.CENTER);
+    p.setTextSize(7.4f);
+    c.drawText("10", 12, 17.2f, p);
+  }
+
+  private void drawVolume(Canvas c, boolean muted) {
+    p.setStyle(Paint.Style.FILL);
+    c.drawRoundRect(2.1f, 8.1f, 7.6f, 15.9f, 1.15f, 1.15f, p);
+    Path speaker = new Path();
+    speaker.moveTo(5.7f, 8.8f);
+    speaker.lineTo(11.5f, 4.2f);
+    speaker.quadTo(13, 3.3f, 13, 5);
+    speaker.lineTo(13, 19);
+    speaker.quadTo(13, 20.7f, 11.5f, 19.8f);
+    speaker.lineTo(5.7f, 15.2f);
+    speaker.close();
+    c.drawPath(speaker, p);
+    p.setStyle(Paint.Style.STROKE);
+    p.setStrokeWidth(1.9f);
+    if (muted) {
+      line(c, 16.5f, 9.3f, 21.9f, 14.7f);
+      line(c, 16.5f, 14.7f, 21.9f, 9.3f);
+    } else {
+      c.drawArc(new RectF(9, 6.6f, 19.3f, 17.4f), -53, 106, false, p);
+      c.drawArc(new RectF(6.5f, 2.8f, 23, 21.2f), -61, 122, false, p);
+    }
   }
 
   private float sixty() {

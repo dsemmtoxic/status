@@ -1,14 +1,29 @@
 <resources>
-    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="AppTheme" parent="AppThemeLight" />
+    <style name="AppThemeLight" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#008476</item>
-        <item name="android:colorPrimary">#008476</item>
-        <item name="android:colorPrimaryDark">#008476</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:statusBarColor">#008476</item>
-        <item name="android:navigationBarColor">#FFFFFF</item>
-        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:navigationBarColor">#101815</item>
         <item name="android:windowBackground">#FFFFFF</item>
-        <item name="android:windowNoTitle">true</item>
+    </style>
+    <style name="AppThemeDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#80E2B7</item>
+        <item name="android:colorBackground">#19241F</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#101815</item>
+        <item name="android:navigationBarColor">#101815</item>
+        <item name="android:windowBackground">#101815</item>
+    </style>
+    <style name="StatusSheetAnimation">
+        <item name="android:windowEnterAnimation">@anim/panel_enter</item>
+        <item name="android:windowExitAnimation">@anim/panel_exit</item>
+    </style>
+    <style name="StatusVideoSeek" parent="android:style/Widget.Material.SeekBar">
+        <item name="android:background">@null</item>
+        <item name="android:minHeight">14dp</item>
+        <item name="android:maxHeight">14dp</item>
     </style>
 </resources>

@@ -3,17 +3,26 @@ package com.toxic.status;
 import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentSender;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.text.format.DateFormat;
 import android.view.Gravity;
 import android.view.TextureView;
 import android.view.View;
@@ -21,6 +30,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -32,11 +42,19 @@ import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.exoplayer.ExoPlayer;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.Set;
 
 public final class ViewerActivity extends Activity implements GestureStage.Listener {
+  private static final int CANVAS = 0xff0b100e;
+  private static final int PLAYER_SURFACE = 0xff080808;
+  private static final int SKIP_SECONDS = 10;
+  private static final float[] PLAYBACK_SPEEDS = {.5f, .75f, 1, 1.25f, 1.5f, 2};
+  private static final int TRASH_MEDIA = 202;
   private SaverApp app;
+  private Ui.Palette colors, playbackColors;
   private List<MediaItem> items = new ArrayList<>();
   private Set<String> savedKeys = new java.util.HashSet<>();
   private int index, loadGeneration;
@@ -44,44 +62,55 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   private ExoPlayer player;
   private GestureStage stage;
   private FrameLayout root;
-  private ImageView image, play, share, more, saveButton;
+  private ImageView image, play, volume, share, saveButton, trashButton;
   private TextureView texture;
-  private TextView title, time, total, hud, zoomReset, error;
+  private TextView title, itemPosition, mediaDate, time, total, speed, hud, error, saveLabel;
   private LinearLayout top, bottom, timeline;
+  private View transportDivider;
   private ProgressBar loading;
   private SeekBar seek;
+  private Dialog removalDialog;
   private boolean controls = true, resumed, seeking, saving, sharing, playOnResume = true;
+  private boolean zoomed, controlsBeforeZoom, playbackFailed, removing, muted;
+  private String playbackIcon;
   private long restorePosition;
-  private float videoAspect = 1, startBrightness;
+  private float videoAspect = 1, startBrightness, playbackSpeed = 1;
   private int startVolume;
   private AudioManager audio;
-  private Bitmap imageBitmap;
   private final Runnable hideHud =
       () -> {
         if (hud != null) hud.setVisibility(View.GONE);
       };
   private final Runnable hideControls =
       () -> {
-        if (player != null && player.isPlaying() && !seeking) setControls(false);
+        if (player != null && player.isPlaying() && !seeking && removalDialog == null) {
+          setControls(false);
+        }
       };
   private final Runnable ticker =
       new Runnable() {
         @Override
         public void run() {
           updatePlayback();
-          if (!isFinishing()) app.main.postDelayed(this, 300);
+          if (resumed && !isFinishing() && player != null) app.main.postDelayed(this, 250);
         }
       };
 
   @Override
   protected void attachBaseContext(Context base) {
-    super.attachBaseContext(AppLanguages.wrap(base));
+    super.attachBaseContext(AppAppearance.withNightMode(AppLanguages.wrap(base), true));
   }
 
   @Override
   public void onCreate(Bundle state) {
     super.onCreate(state);
+    if (Build.VERSION.SDK_INT >= 34) {
+      overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, R.anim.viewer_enter, 0);
+      overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, R.anim.viewer_exit);
+    }
+    colors = Ui.colors(this);
     app = (SaverApp) getApplication();
+    playbackColors = Ui.colors(AppAppearance.wrap(app));
     audio = (AudioManager) getSystemService(AUDIO_SERVICE);
     setVolumeControlStream(AudioManager.STREAM_MUSIC);
     session = getIntent().getStringExtra("session");
@@ -89,6 +118,8 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     if (state != null) {
       restorePosition = state.getLong("position");
       playOnResume = state.getBoolean("playing", true);
+      playbackSpeed = state.getFloat("speed", 1);
+      muted = state.getBoolean("muted");
     }
     build();
     app.io.execute(
@@ -106,7 +137,8 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
                     return;
                   }
                   index = Math.max(0, Math.min(index, items.size() - 1));
-                  showItem();
+                  discardUnavailableSaved();
+                  if (!isFinishing()) showItem();
                 });
           } catch (Exception e) {
             app.main.post(
@@ -128,143 +160,335 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
 
   private void build() {
     root = new FrameLayout(this);
-    Ui.systemBackground(root, Color.BLACK, Ui.GREEN);
+    root.setMotionEventSplittingEnabled(false);
+    root.setBackgroundColor(CANVAS);
     setContentView(root);
-    Ui.edgeToEdge(this, root);
+    Ui.edgeToEdge(this, root, false, false);
     stage = new GestureStage(this);
     root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
+    texture = new TextureView(this);
+    stage.media.addView(texture, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+    texture.setVisibility(View.GONE);
     image = new ImageView(this);
     image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     stage.media.addView(image, new FrameLayout.LayoutParams(-1, -1));
-    texture = new TextureView(this);
-    stage.media.addView(texture, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-    texture.setVisibility(View.GONE);
-    stage.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitVideo());
+    stage.addOnLayoutChangeListener(
+        (v, l, t, r, b, ol, ot, or, ob) -> {
+          if (texture.getVisibility() == View.VISIBLE) fitVideo();
+        });
     loading = new ProgressBar(this);
-    loading.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Ui.GREEN));
+    loading.setIndeterminateTintList(ColorStateList.valueOf(colors.accent()));
     root.addView(loading, new FrameLayout.LayoutParams(d(30), d(30), Gravity.CENTER));
-    error = Ui.text(this, getString(R.string.viewer_unavailable), 15, Color.WHITE, false);
-    error.setLineSpacing(d(7), 1);
-    error.setGravity(Gravity.CENTER);
-    error.setPadding(d(25), d(25), d(25), d(25));
+    error = Ui.button(this, getString(R.string.viewer_unavailable), false);
     error.setVisibility(View.GONE);
-    root.addView(error, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+    root.addView(error, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
     error.setOnClickListener(v -> showItem());
 
-    top = Ui.column(this);
-    top.setBackgroundColor(Ui.GREEN);
-    LinearLayout bar = Ui.row(this);
-    bar.setPadding(d(4), 0, d(4), 0);
-    ImageView back =
-        Ui.iconButton(this, "back", getString(R.string.back_to_grid), Color.WHITE, Ui.GREEN);
+    top = Ui.row(this);
+    top.setPadding(d(5), d(3), d(5), d(3));
+    top.setBackground(Ui.bg(colors.surface(), 20, this));
+    ImageView back = control("back", R.string.back_to_grid);
     back.setOnClickListener(v -> finish());
-    bar.addView(back, Ui.lp(this, 48, 48));
-    title = Ui.text(this, getString(R.string.status_label), 18, Color.WHITE, false);
+    top.addView(back, Ui.lp(this, 48, 48));
+    LinearLayout headings = Ui.column(this);
+    headings.setPaddingRelative(d(6), 0, d(6), 0);
+    LinearLayout titleRow = Ui.row(this);
+    title = Ui.text(this, getString(R.string.status_label), 16, colors.text(), true);
     title.setSingleLine(true);
     title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    title.setPadding(d(8), 0, d(8), 0);
-    bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-    more = Ui.iconButton(this, "more", getString(R.string.media_options), Color.WHITE, Ui.GREEN);
-    more.setOnClickListener(v -> options());
-    bar.addView(more, Ui.lp(this, 48, 48));
-    top.addView(bar, Ui.lp(this, -1, 56));
-    root.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+    titleRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+    itemPosition = Ui.text(this, "", 12, colors.muted(), false);
+    titleRow.addView(itemPosition);
+    headings.addView(titleRow, Ui.lp(this, -1, -2));
+    mediaDate = Ui.text(this, "", 12, colors.muted(), false);
+    mediaDate.setPadding(0, d(4), 0, 0);
+    mediaDate.setVisibility(View.GONE);
+    headings.addView(mediaDate, Ui.lp(this, -1, -2));
+    top.addView(headings, new LinearLayout.LayoutParams(0, -2, 1));
+    trashButton = Ui.iconButton(
+        this, "trash", getString(R.string.move_to_trash), colors.danger(), 0xff39302e);
+    trashButton.setPadding(d(10), d(10), d(10), d(10));
+    Ui.ripple(trashButton, 0xff39302e, 22);
+    trashButton.setVisibility(View.GONE);
+    trashButton.setOnClickListener(v -> confirmRemoval());
+    LinearLayout.LayoutParams trashLp = Ui.lp(this, 44, 44);
+    trashLp.setMarginStart(d(4));
+    trashLp.setMarginEnd(d(2));
+    top.addView(trashButton, trashLp);
+    root.addView(top, floatingPanel(Gravity.TOP));
 
     bottom = Ui.column(this);
-    bottom.setBackgroundColor(Color.WHITE);
-    timeline = Ui.row(this);
-    timeline.setPadding(d(8), 0, d(16), 0);
-    play = Ui.iconButton(this, "pause", getString(R.string.pause_video), Ui.GREEN, Color.WHITE);
-    play.setOnClickListener(v -> togglePlaying());
-    timeline.addView(play, Ui.lp(this, 48, 48));
-    time = Ui.text(this, Ui.time(0), 11, Ui.MUTED, false);
-    timeline.addView(time, Ui.lp(this, 32, -2));
-    seek = new SeekBar(this);
+    bottom.setPadding(d(8), d(6), d(8), d(6));
+    bottom.setBackground(Ui.bg(colors.surface(), 21, this));
+    buildTimeline();
+    bottom.addView(timeline);
+    transportDivider = new View(this);
+    transportDivider.setBackgroundColor(0x23ffffff);
+    LinearLayout.LayoutParams divider = new LinearLayout.LayoutParams(-1, d(1));
+    divider.setMargins(d(12), d(6), d(12), d(5));
+    bottom.addView(transportDivider, divider);
+    LinearLayout actions = Ui.row(this);
+    share = control("share", R.string.share_media);
+    addAction(actions, share, R.string.viewer_share, this::share);
+    saveButton = control("download", R.string.save_to_gallery);
+    saveLabel = addAction(actions, saveButton, R.string.viewer_save, this::save);
+    bottom.addView(actions, Ui.lp(this, -1, -2));
+    root.addView(bottom, floatingPanel(Gravity.BOTTOM));
+
+    hud = Ui.text(this, "", 16, colors.text(), true);
+    hud.setGravity(Gravity.CENTER);
+    hud.setPadding(d(20), d(14), d(20), d(14));
+    hud.setBackground(Ui.bg(colors.surface(), 16, this));
+    hud.setVisibility(View.GONE);
+    root.addView(hud, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+  }
+
+  private FrameLayout.LayoutParams floatingPanel(int gravity) {
+    FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-1, -2, gravity);
+    params.setMargins(d(12), d(8), d(12), d(8));
+    return params;
+  }
+
+  private ImageView control(String name, int label) {
+    return Ui.iconButton(this, name, getString(label), colors.text(), Color.TRANSPARENT);
+  }
+
+  private TextView addAction(LinearLayout row, ImageView icon, int label, Runnable action) {
+    LinearLayout cell = Ui.column(this);
+    cell.setGravity(Gravity.CENTER);
+    cell.setPadding(d(2), 0, d(2), d(5));
+    Ui.ripple(cell, Color.TRANSPARENT, 14);
+    cell.setOnClickListener(
+        v -> {
+          if (icon.isEnabled()) action.run();
+        });
+    cell.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    icon.setOnClickListener(v -> action.run());
+    icon.setPadding(d(8), d(7), d(8), d(5));
+    cell.addView(icon, Ui.lp(this, 36, 36));
+    TextView caption = Ui.text(this, getString(label), 12, colors.muted(), true);
+    caption.setGravity(Gravity.CENTER);
+    caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    cell.addView(caption, Ui.lp(this, -1, -2));
+    row.addView(cell, new LinearLayout.LayoutParams(0, -2, 1));
+    return caption;
+  }
+
+  private void buildTimeline() {
+    timeline = Ui.column(this);
+    timeline.setVisibility(View.GONE);
+    timeline.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+    timeline.setPadding(d(8), 0, d(8), 0);
+    seek = new SeekBar(this, null, 0, R.style.StatusVideoSeek);
     seek.setMax(1000);
     seek.setContentDescription(getString(R.string.video_progress));
-    seek.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.GREEN));
-    seek.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.GREEN));
-    seek.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Ui.BORDER));
-    timeline.addView(seek, new LinearLayout.LayoutParams(0, d(48), 1));
-    total = Ui.text(this, Ui.time(0), 11, Ui.MUTED, false);
+    seek.setPadding(d(6), 0, d(6), 0);
+    styleSeekBar();
+    timeline.addView(seek, Ui.lp(this, -1, 44));
+
+    LinearLayout labels = Ui.row(this);
+    labels.setPadding(d(6), 0, d(6), 0);
+    time = Ui.text(this, Ui.time(0), 13, Color.WHITE, true);
+    time.setFontFeatureSettings("tnum");
+    time.setTextDirection(View.TEXT_DIRECTION_LTR);
+    labels.addView(time, new LinearLayout.LayoutParams(0, -2, 1));
+    total = Ui.text(this, Ui.time(0), 13, Color.WHITE, true);
+    total.setFontFeatureSettings("tnum");
     total.setGravity(Gravity.END);
-    timeline.addView(total, Ui.lp(this, 32, -2));
-    bottom.addView(timeline);
+    total.setTextDirection(View.TEXT_DIRECTION_LTR);
+    labels.addView(total, Ui.lp(this, -2, -2));
+    timeline.addView(labels);
+
+    LinearLayout transport = Ui.row(this);
+    transport.setGravity(Gravity.CENTER);
+    speed = Ui.text(this, "", 15, Color.WHITE, true);
+    speed.setGravity(Gravity.CENTER);
+    speed.setFocusable(true);
+    Ui.ripple(speed, Color.TRANSPARENT, 24);
+    speed.setOnClickListener(this::showSpeeds);
+    transport.addView(speed, new LinearLayout.LayoutParams(0, d(48), 1));
+
+    ImageView rewind = whiteControl("rewind", seekLabel(-SKIP_SECONDS));
+    rewind.setOnClickListener(v -> seek(-SKIP_SECONDS));
+    transport.addView(rewind, Ui.lp(this, 48, 48));
+
+    play = whiteControl("pause", getString(R.string.pause_video));
+    play.setImageDrawable(new Icons("pause", playbackColors.onAccent()));
+    play.setOnClickListener(v -> togglePlaying());
+    play.setPadding(d(17), d(17), d(17), d(17));
+    Ui.ripple(play, playbackColors.accent(), 29);
+    LinearLayout.LayoutParams playLp = Ui.lp(this, 58, 58);
+    playLp.setMargins(d(5), 0, d(5), 0);
+    transport.addView(play, playLp);
+
+    ImageView forward = whiteControl("forward", seekLabel(SKIP_SECONDS));
+    forward.setOnClickListener(v -> seek(SKIP_SECONDS));
+    transport.addView(forward, Ui.lp(this, 48, 48));
+    volume = whiteControl("volume", getString(R.string.mute_video));
+    volume.setOnClickListener(v -> {
+      muted = !muted;
+      applyVolume();
+      autoHide();
+    });
+    transport.addView(volume, new LinearLayout.LayoutParams(0, d(48), 1));
+    timeline.addView(transport, Ui.lp(this, -1, 69));
+    updateSpeedLabel();
+    applyVolume();
+
     seek.setOnSeekBarChangeListener(
         new SeekBar.OnSeekBarChangeListener() {
           @Override
-          public void onStartTrackingTouch(SeekBar s) {
+          public void onStartTrackingTouch(SeekBar bar) {
             seeking = true;
             app.main.removeCallbacks(hideControls);
           }
 
           @Override
-          public void onStopTrackingTouch(SeekBar s) {
-            if (player != null && player.getDuration() > 0)
-              player.seekTo(player.getDuration() * s.getProgress() / 1000);
+          public void onStopTrackingTouch(SeekBar bar) {
+            seekToProgress(bar.getProgress());
             seeking = false;
             autoHide();
           }
 
           @Override
-          public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
-            if (fromUser && player != null && player.getDuration() > 0)
-              time.setText(Ui.time(player.getDuration() * progress / 1000));
+          public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+            if (!fromUser || player == null || player.getDuration() <= 0) return;
+            if (seeking) time.setText(Ui.time(player.getDuration() * progress / 1000));
+            else seekToProgress(progress);
           }
         });
-    LinearLayout actions = Ui.row(this);
-    share = Ui.iconButton(this, "share", getString(R.string.share_media), Ui.GREEN, Color.WHITE);
-    share.setOnClickListener(v -> share());
-    actions.addView(share, new LinearLayout.LayoutParams(0, d(56), 1));
-    saveButton =
-        Ui.iconButton(this, "download", getString(R.string.save_to_gallery), Ui.GREEN, Color.WHITE);
-    saveButton.setId(View.generateViewId());
-    saveButton.setOnClickListener(v -> save());
-    actions.addView(saveButton, new LinearLayout.LayoutParams(0, d(56), 1));
-    bottom.addView(actions);
-    root.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-    hud = Ui.text(this, "", 16, Color.WHITE, true);
-    hud.setGravity(Gravity.CENTER);
-    hud.setPadding(d(20), d(14), d(20), d(14));
-    hud.setBackground(Ui.bg(0xd92b3330, 8, this));
-    hud.setVisibility(View.GONE);
-    root.addView(hud, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-    zoomReset = Ui.text(this, getString(R.string.reset_zoom), 12, Color.WHITE, true);
-    zoomReset.setPadding(d(14), d(10), d(14), d(10));
-    zoomReset.setBackground(Ui.bg(0xc92b3330, 20, this));
-    zoomReset.setVisibility(View.GONE);
-    FrameLayout.LayoutParams resetLp =
-        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-    resetLp.topMargin = d(68);
-    root.addView(zoomReset, resetLp);
-    zoomReset.setOnClickListener(v -> stage.reset());
+  }
+
+  private ImageView whiteControl(String icon, String description) {
+    ImageView button = Ui.iconButton(this, icon, description, Color.WHITE, Color.TRANSPARENT);
+    button.setPadding(d(10), d(10), d(10), d(10));
+    Ui.ripple(button, Color.TRANSPARENT, 24);
+    return button;
+  }
+
+  private void styleSeekBar() {
+    Drawable track = Ui.bg(0x54ffffff, 10, this);
+    Drawable buffer = new ClipDrawable(Ui.bg(0x38ffffff, 10, this), Gravity.START, ClipDrawable.HORIZONTAL);
+    Drawable elapsed = new ClipDrawable(
+        Ui.bg(playbackColors.accent(), 10, this), Gravity.START, ClipDrawable.HORIZONTAL);
+    LayerDrawable layers = new LayerDrawable(new Drawable[] {track, buffer, elapsed});
+    layers.setId(0, android.R.id.background);
+    layers.setId(1, android.R.id.secondaryProgress);
+    layers.setId(2, android.R.id.progress);
+    for (int i = 0; i < layers.getNumberOfLayers(); i++) {
+      layers.setLayerHeight(i, d(14));
+      layers.setLayerGravity(i, Gravity.CENTER_VERTICAL | Gravity.FILL_HORIZONTAL);
+    }
+    seek.setProgressTintList(null);
+    seek.setProgressBackgroundTintList(null);
+    seek.setSecondaryProgressTintList(null);
+    seek.setProgressDrawable(layers);
+    GradientDrawable thumb = Ui.bg(playbackColors.accent(), 3, this);
+    thumb.setSize(d(5), d(36));
+    seek.setThumb(thumb);
+    seek.setThumbTintList(null);
+    seek.setSplitTrack(false);
+    seek.setThumbOffset(d(2.5f));
+  }
+
+  private String seekLabel(int seconds) {
+    return getString(seconds > 0 ? R.string.seek_forward : R.string.seek_backward, Math.abs(seconds));
+  }
+
+  private String speedLabel(float value) {
+    return java.text.NumberFormat.getNumberInstance(getResources().getConfiguration().getLocales().get(0))
+        .format(value) + "×";
+  }
+
+  private void updateSpeedLabel() {
+    String label = speedLabel(playbackSpeed);
+    speed.setText(label);
+    speed.setContentDescription(getString(R.string.video_speed, label));
+  }
+
+  private void showSpeeds(View anchor) {
+    PopupMenu menu = new PopupMenu(this, anchor);
+    for (int i = 0; i < PLAYBACK_SPEEDS.length; i++) {
+      float value = PLAYBACK_SPEEDS[i];
+      menu.getMenu().add(1, i, i, speedLabel(value))
+          .setCheckable(true).setChecked(value == playbackSpeed);
+    }
+    menu.getMenu().setGroupCheckable(1, true, true);
+    menu.setOnMenuItemClickListener(item -> {
+      playbackSpeed = PLAYBACK_SPEEDS[item.getItemId()];
+      if (player != null) player.setPlaybackSpeed(playbackSpeed);
+      updateSpeedLabel();
+      return true;
+    });
+    app.main.removeCallbacks(hideControls);
+    menu.setOnDismissListener(popup -> autoHide());
+    menu.show();
+  }
+
+  private void applyVolume() {
+    if (player != null) player.setVolume(muted ? 0 : 1);
+    volume.setImageDrawable(new Icons(muted ? "muted" : "volume", Color.WHITE));
+    volume.setContentDescription(getString(muted ? R.string.unmute_video : R.string.mute_video));
+  }
+
+  private void seekToProgress(int progress) {
+    if (player != null && player.getDuration() > 0) {
+      player.seekTo(player.getDuration() * progress / 1000);
+    }
   }
 
   private void showItem() {
+    showItem(null);
+  }
+
+  private void showItem(Drawable preview) {
     MediaItem item = current();
     if (item == null) return;
     int request = ++loadGeneration;
     releasePlayer();
+    playbackFailed = false;
+    seeking = false;
     error.setVisibility(View.GONE);
-    loading.setVisibility(View.VISIBLE);
-    image.setImageDrawable(null);
-    recycleImage();
     stage.configure(item.video, this);
-    title.setText(
+    if (preview == null) {
+      Bitmap cached = app.thumbnails.cachedPreview(item);
+      if (cached == null) image.setImageDrawable(null);
+      else image.setImageBitmap(cached);
+    } else image.setImageDrawable(preview);
+    Drawable poster = image.getDrawable();
+    boolean hasPoster = poster != null;
+    image.setVisibility(!item.video || hasPoster ? View.VISIBLE : View.GONE);
+    texture.setVisibility(item.video ? View.VISIBLE : View.GONE);
+    if (hasPoster) stage.aspect(poster.getIntrinsicWidth() / (float) poster.getIntrinsicHeight());
+    loading.setVisibility(hasPoster ? View.GONE : View.VISIBLE);
+    prepareNeighbors();
+    title.setText(item.video ? R.string.viewer_video : R.string.viewer_photo);
+    updatePosition();
+    showMediaDate(item, request);
+    trashButton.setVisibility(item.saved ? View.VISIBLE : View.GONE);
+    trashButton.setContentDescription(
         getString(
-            item.video ? R.string.viewer_video_title : R.string.viewer_status_title, index + 1));
+            StatusRepository.supportsTrash(item) ? R.string.move_to_trash : R.string.delete_saved));
     timeline.setVisibility(item.video ? View.VISIBLE : View.GONE);
+    transportDivider.setVisibility(item.video ? View.VISIBLE : View.GONE);
+    bottom.setBackground(item.video ? Ui.bg(PLAYER_SURFACE, 0, this) : Ui.bg(colors.surface(), 21, this));
+    FrameLayout.LayoutParams panel = floatingPanel(Gravity.BOTTOM);
+    if (item.video) panel.setMargins(0, 0, 0, 0);
+    bottom.setLayoutParams(panel);
     time.setText(Ui.time(0));
     total.setText(Ui.time(0));
     seek.setProgress(0);
-    image.setVisibility(item.video ? View.GONE : View.VISIBLE);
-    texture.setVisibility(item.video ? View.VISIBLE : View.GONE);
+    seek.setSecondaryProgress(0);
     updateSaveButton();
     setControls(true);
     if (item.video) {
-      videoAspect = 9f / 16;
+      videoAspect = hasPoster ? poster.getIntrinsicWidth() / (float) poster.getIntrinsicHeight() : 9f / 16;
       fitVideo();
       player = new ExoPlayer.Builder(this).build();
+      player.setRepeatMode(Player.REPEAT_MODE_ONE);
+      player.setPlaybackSpeed(playbackSpeed);
+      applyVolume();
       player.setVideoTextureView(texture);
       player.setAudioAttributes(
           new AudioAttributes.Builder()
@@ -278,7 +502,9 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
             @Override
             public void onPlaybackStateChanged(int state) {
               if (request != loadGeneration) return;
-              loading.setVisibility(state == Player.STATE_BUFFERING ? View.VISIBLE : View.GONE);
+              loading.setVisibility(
+                  state == Player.STATE_BUFFERING && image.getDrawable() == null
+                      ? View.VISIBLE : View.GONE);
               updatePlayback();
               if (state == Player.STATE_ENDED) setControls(true);
             }
@@ -293,10 +519,18 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
 
             @Override
             public void onVideoSizeChanged(VideoSize size) {
-              if (size.height > 0) {
+              if (request == loadGeneration && size.width > 0 && size.height > 0) {
                 videoAspect = size.width * size.pixelWidthHeightRatio / size.height;
                 fitVideo();
               }
+            }
+
+            @Override
+            public void onRenderedFirstFrame() {
+              if (request != loadGeneration) return;
+              loading.setVisibility(View.GONE);
+              image.setVisibility(View.GONE);
+              image.setImageDrawable(null);
             }
 
             @Override
@@ -311,8 +545,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
         restorePosition = 0;
       }
       player.setPlayWhenReady(resumed && playOnResume);
-      app.main.removeCallbacks(ticker);
-      app.main.post(ticker);
+      if (resumed) app.main.post(ticker);
     } else {
       app.main.removeCallbacks(ticker);
       app.io.execute(
@@ -334,7 +567,6 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
                     showError();
                     return;
                   }
-                  imageBitmap = result;
                   image.setImageBitmap(result);
                   stage.aspect(result.getWidth() / (float) result.getHeight());
                 });
@@ -342,8 +574,24 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     }
   }
 
+  private void prepareNeighbors() {
+    boolean previous = index > 0;
+    boolean next = index + 1 < items.size();
+    stage.setNeighbors(previous, next);
+    loadNeighbor(stage.previousPreview, previous ? items.get(index - 1) : null);
+    loadNeighbor(stage.nextPreview, next ? items.get(index + 1) : null);
+  }
+
+  private void loadNeighbor(ImageView view, MediaItem item) {
+    if (item != null) app.thumbnails.loadPreview(item, view);
+    else {
+      view.setTag(null);
+      view.setImageDrawable(null);
+    }
+  }
+
   private void fitVideo() {
-    if (texture == null || stage == null || stage.getWidth() == 0 || videoAspect <= 0) return;
+    if (stage.getWidth() == 0 || stage.getHeight() == 0 || videoAspect <= 0) return;
     int width = stage.getWidth(), height = Math.round(width / videoAspect);
     if (height > stage.getHeight()) {
       height = stage.getHeight();
@@ -360,17 +608,12 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   }
 
   private void showError() {
+    playbackFailed = true;
     loading.setVisibility(View.GONE);
     error.setVisibility(View.VISIBLE);
+    timeline.setVisibility(View.GONE);
     stage.setKeepScreenOn(false);
     setControls(true);
-  }
-
-  private void recycleImage() {
-    if (imageBitmap != null) {
-      imageBitmap.recycle();
-      imageBitmap = null;
-    }
   }
 
   private void releasePlayer() {
@@ -380,13 +623,90 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     }
     stage.setKeepScreenOn(false);
     app.main.removeCallbacks(hideControls);
+    app.main.removeCallbacks(ticker);
   }
 
   @Override
   protected void onResume() {
     super.onResume();
     resumed = true;
-    if (player != null) player.setPlayWhenReady(playOnResume);
+    if (player != null) {
+      player.setPlayWhenReady(playOnResume);
+      app.main.removeCallbacks(ticker);
+      app.main.post(ticker);
+    }
+    if (!items.isEmpty()) refreshSavedState();
+  }
+
+  private void refreshSavedState() {
+    app.io.execute(
+        () -> {
+          Set<String> keys;
+          try {
+            keys = app.repository.savedKeys();
+          } catch (RuntimeException e) {
+            return;
+          }
+          app.main.post(
+              () -> {
+                if (isFinishing() || isDestroyed()) return;
+                savedKeys = keys;
+                if (discardUnavailableSaved()) {
+                  if (!isFinishing()) {
+                    restorePosition = 0;
+                    showItem();
+                  }
+                } else {
+                  updateSaveButton();
+                }
+              });
+        });
+  }
+
+  private boolean discardUnavailableSaved() {
+    MediaItem selected = current();
+    if (selected == null || !selected.saved) return false;
+    int previousSize = items.size();
+    items.removeIf(item -> item.saved && !savedKeys.contains(item.key));
+    if (items.isEmpty()) {
+      finish();
+      return true;
+    }
+    int previousIndex = items.indexOf(selected);
+    index = previousIndex >= 0 ? previousIndex : Math.min(index, items.size() - 1);
+    updatePosition();
+    if (previousIndex >= 0 && items.size() != previousSize) {
+      stage.cancelPaging();
+      prepareNeighbors();
+    }
+    return previousIndex < 0;
+  }
+
+  private void updatePosition() {
+    itemPosition.setText(getString(R.string.viewer_position, index + 1, items.size()));
+  }
+
+  private void showMediaDate(MediaItem item, int request) {
+    long timestamp = item.mediaTimestamp > 0 ? item.mediaTimestamp : item.modified;
+    renderMediaDate(timestamp, item.saved && item.mediaTimestamp <= 0);
+    app.thumbnails.loadEmbeddedDate(
+        item,
+        embedded -> {
+          if (!isFinishing() && !isDestroyed() && request == loadGeneration) {
+            renderMediaDate(embedded, false);
+          }
+        });
+  }
+
+  private void renderMediaDate(long timestamp, boolean savedDate) {
+    mediaDate.setVisibility(timestamp > 0 ? View.VISIBLE : View.GONE);
+    if (timestamp <= 0) return;
+    Date date = new Date(timestamp);
+    mediaDate.setText(
+        getString(
+            savedDate ? R.string.viewer_saved_date : R.string.viewer_media_date,
+            DateFormat.getDateFormat(this).format(date),
+            DateFormat.getTimeFormat(this).format(date)));
   }
 
   @Override
@@ -398,6 +718,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
       player.pause();
     }
     app.main.removeCallbacks(hideControls);
+    app.main.removeCallbacks(ticker);
   }
 
   @Override
@@ -405,7 +726,9 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     super.onSaveInstanceState(state);
     state.putInt("index", index);
     state.putLong("position", player == null ? 0 : player.getCurrentPosition());
-    state.putBoolean("playing", player == null || playOnResume);
+    state.putBoolean("playing", playOnResume);
+    state.putFloat("speed", playbackSpeed);
+    state.putBoolean("muted", muted);
   }
 
   @Override
@@ -415,17 +738,28 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     app.main.removeCallbacks(ticker);
     app.main.removeCallbacks(hideHud);
     releasePlayer();
+    if (removalDialog != null) removalDialog.dismiss();
+    stage.previousPreview.setTag(null);
+    stage.nextPreview.setTag(null);
     image.setImageDrawable(null);
-    recycleImage();
+  }
+
+  @Override
+  public void finish() {
+    super.finish();
+    if (Build.VERSION.SDK_INT < 34) overridePendingTransition(0, R.anim.viewer_exit);
   }
 
   @Override
   public void navigate(int direction) {
     if (items.isEmpty() || index + direction < 0 || index + direction >= items.size()) return;
+    ImageView neighbor = direction > 0 ? stage.nextPreview : stage.previousPreview;
+    Drawable preview = neighbor.getDrawable();
+    Drawable.ConstantState state = preview == null ? null : preview.getConstantState();
     index += direction;
     restorePosition = 0;
     playOnResume = true;
-    showItem();
+    showItem(state == null ? null : state.newDrawable(getResources()));
   }
 
   @Override
@@ -435,22 +769,55 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
 
   private void setControls(boolean visible) {
     controls = visible;
-    Ui.systemBackground(root, Color.BLACK, visible ? Ui.GREEN : Color.BLACK);
-    top.setVisibility(visible ? View.VISIBLE : View.GONE);
-    bottom.setVisibility(visible ? View.VISIBLE : View.GONE);
-    zoomReset.setVisibility(stage.zoom() > 1.01f && visible ? View.VISIBLE : View.GONE);
+    showPanel(top, visible, -d(10));
+    showPanel(bottom, visible, d(10));
     if (visible) autoHide();
+    else app.main.removeCallbacks(hideControls);
+  }
+
+  private void showPanel(View view, boolean visible, float offset) {
+    if (visible) {
+      if (view.getVisibility() != View.VISIBLE) Ui.reveal(view, offset);
+      else {
+        view.animate().cancel();
+        view.animate().alpha(1).translationY(0).setDuration(165).start();
+      }
+    } else if (view.getVisibility() == View.VISIBLE) {
+      view.animate().cancel();
+      if (!Ui.animationsEnabled()) {
+        view.setVisibility(View.GONE);
+      } else {
+        view.animate()
+            .alpha(0)
+            .translationY(offset)
+            .setDuration(135)
+            .withEndAction(
+                () -> {
+                  if (!controls) view.setVisibility(View.GONE);
+                })
+            .start();
+      }
+    }
   }
 
   private void autoHide() {
     app.main.removeCallbacks(hideControls);
-    if (player != null && player.isPlaying() && controls) app.main.postDelayed(hideControls, 4000);
+    if (resumed && player != null && player.isPlaying() && controls && !seeking) {
+      app.main.postDelayed(hideControls, 4000);
+    }
   }
 
   @Override
   public void zoomChanged(float scale) {
-    if (zoomReset != null)
-      zoomReset.setVisibility(scale > 1.01f && controls ? View.VISIBLE : View.GONE);
+    boolean isZoomed = scale > 1.01f;
+    if (zoomed == isZoomed) return;
+    zoomed = isZoomed;
+    if (zoomed) {
+      controlsBeforeZoom = controls;
+      setControls(false);
+    } else {
+      setControls(controls || controlsBeforeZoom);
+    }
   }
 
   @Override
@@ -459,14 +826,14 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     long position =
         Math.max(0, Math.min(player.getDuration(), player.getCurrentPosition() + seconds * 1000L));
     player.seekTo(position);
-    showHud(seconds > 0 ? getString(R.string.seek_forward) : getString(R.string.seek_backward));
+    showHud(seekLabel(seconds));
     updatePlayback();
     autoHide();
   }
 
   private void togglePlaying() {
-    if (player == null) return;
-    if (player.isPlaying()) {
+    if (player == null || playbackFailed) return;
+    if (player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED) {
       player.pause();
       playOnResume = false;
     } else {
@@ -479,16 +846,28 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   }
 
   private void updatePlayback() {
-    if (player == null) return;
-    boolean playing = player.isPlaying();
-    play.setImageDrawable(new Icons(playing ? "pause" : "play", Ui.GREEN));
-    play.setContentDescription(
-        playing ? getString(R.string.pause_video) : getString(R.string.play_video));
+    if (player == null || playbackFailed) return;
+    boolean ended = player.getPlaybackState() == Player.STATE_ENDED;
+    boolean playing = !ended && player.getPlayWhenReady();
+    String icon = ended ? "replay" : playing ? "pause" : "play";
+    if (!icon.equals(playbackIcon)) {
+      playbackIcon = icon;
+      play.setImageDrawable(new Icons(icon, playbackColors.onAccent()));
+      play.setContentDescription(
+          getString(
+              ended
+                  ? R.string.replay_video
+                  : playing ? R.string.pause_video : R.string.play_video));
+    }
     long duration = Math.max(0, player.getDuration()),
         position = Math.max(0, player.getCurrentPosition());
+    seek.setEnabled(duration > 0);
     if (!seeking) {
       time.setText(Ui.time(position));
       seek.setProgress(duration > 0 ? (int) (position * 1000 / duration) : 0);
+    }
+    if (duration > 0) {
+      seek.setSecondaryProgress((int) (player.getBufferedPosition() * 1000 / duration));
     }
     total.setText(Ui.time(duration));
   }
@@ -523,6 +902,10 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
         audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
       } catch (SecurityException ignored) {
       }
+      if (muted) {
+        muted = false;
+        applyVolume();
+      }
       showHud(getString(R.string.volume_value, Math.round(value * 100f / Math.max(1, max))));
     }
     app.main.removeCallbacks(hideControls);
@@ -538,12 +921,14 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   private void updateSaveButton() {
     MediaItem item = current();
     boolean isSaved = item != null && (item.saved || savedKeys.contains(item.key));
-    saveButton.setImageDrawable(new Icons(isSaved ? "check" : "download", Ui.GREEN));
+    saveButton.setImageDrawable(new Icons(isSaved ? "check" : "download", colors.accent()));
     saveButton.setContentDescription(
         saving
             ? getString(R.string.saving)
             : isSaved ? getString(R.string.saved_to_gallery) : getString(R.string.save_to_gallery));
     saveButton.setAlpha(saving ? .6f : 1);
+    saveLabel.setText(isSaved ? R.string.viewer_saved : R.string.viewer_save);
+    saveLabel.setTextColor(colors.accent());
     saveButton.setEnabled(!saving && !isSaved && item != null);
   }
 
@@ -632,91 +1017,110 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
         });
   }
 
-  private void options() {
+  private void confirmRemoval() {
     MediaItem item = current();
-    if (item == null) return;
-    setControls(true);
+    if (item == null || !item.saved || removing || removalDialog != null) return;
+    stage.cancelPaging();
+    boolean canTrash = StatusRepository.supportsTrash(item);
     LinearLayout box = Ui.column(this);
-    box.addView(Ui.text(this, getString(R.string.media_options), 22, Ui.TEXT, true));
-    Ui.gap(box, 16);
-    Dialog dialog = Ui.sheet(this, box);
-    TextView gestures = Ui.button(this, getString(R.string.view_gestures), false);
-    box.addView(gestures, Ui.lp(this, -1, 52));
-    gestures.setOnClickListener(
-        v -> {
-          dialog.dismiss();
-          gestureHelp();
-        });
-    if (item.saved) {
-      Ui.gap(box, 10);
-      TextView delete = Ui.button(this, getString(R.string.delete_saved), false);
-      delete.setTextColor(0xffb3261e);
-      box.addView(delete, Ui.lp(this, -1, 52));
-      delete.setOnClickListener(
-          v -> {
-            dialog.dismiss();
-            confirmDelete(item);
-          });
-    }
-    dialog.show();
-  }
-
-  private void gestureHelp() {
-    LinearLayout box = Ui.column(this);
-    box.addView(Ui.text(this, getString(R.string.gestures_title), 22, Ui.TEXT, true));
-    Ui.gap(box, 18);
-    TextView text = Ui.text(this, getString(R.string.gestures_body), 14, Ui.MUTED, false);
-    text.setLineSpacing(d(4), 1);
-    box.addView(text);
-    Ui.gap(box, 22);
-    TextView done = Ui.button(this, getString(R.string.done), true);
-    box.addView(done, Ui.lp(this, -1, 52));
-    Dialog dialog = Ui.sheet(this, box);
-    done.setOnClickListener(v -> dialog.dismiss());
-    dialog.show();
-  }
-
-  private void confirmDelete(MediaItem item) {
-    LinearLayout box = Ui.column(this);
-    box.addView(Ui.text(this, getString(R.string.delete_title), 22, Ui.TEXT, true));
-    Ui.gap(box, 12);
-    TextView text = Ui.text(this, getString(R.string.delete_body), 14, Ui.MUTED, false);
-    text.setLineSpacing(d(4), 1);
-    box.addView(text);
-    Ui.gap(box, 22);
-    TextView remove = Ui.button(this, getString(R.string.delete_file), true);
-    box.addView(remove, Ui.lp(this, -1, 52));
+    ImageView symbol = Ui.icon(this, "trash", colors.danger());
+    symbol.setBackground(Ui.bg(0xff39302e, 24, this));
+    symbol.setPadding(d(11), d(11), d(11), d(11));
+    box.addView(symbol, Ui.lp(this, 48, 48));
+    Ui.gap(box, 13);
+    box.addView(Ui.text(this, getString(canTrash ? R.string.trash_title : R.string.delete_title),
+        22, colors.text(), true));
     Ui.gap(box, 10);
+    TextView text = Ui.text(this, getString(canTrash ? R.string.trash_body : R.string.delete_body),
+        15, colors.muted(), false);
+    text.setLineSpacing(d(4), 1);
+    box.addView(text);
+    Ui.gap(box, 20);
+    TextView remove = Ui.button(this,
+        getString(canTrash ? R.string.move_to_trash : R.string.delete_file), true);
+    remove.setTextColor(0xff50201d);
+    Ui.ripple(remove, colors.danger(), 20);
+    box.addView(remove, Ui.lp(this, -1, -2));
+    Ui.gap(box, 6);
     TextView cancel = Ui.button(this, getString(R.string.cancel), false);
-    box.addView(cancel, Ui.lp(this, -1, 52));
+    Ui.ripple(cancel, Color.TRANSPARENT, 20);
+    cancel.setTextColor(colors.text());
+    box.addView(cancel, Ui.lp(this, -1, -2));
     Dialog dialog = Ui.sheet(this, box);
+    removalDialog = dialog;
+    app.main.removeCallbacks(hideControls);
+    dialog.setOnDismissListener(dismissed -> {
+      removalDialog = null;
+      autoHide();
+    });
     cancel.setOnClickListener(v -> dialog.dismiss());
-    remove.setOnClickListener(
-        v -> {
-          dialog.dismiss();
-          app.io.execute(
-              () -> {
-                try {
-                  app.repository.deleteSaved(item);
-                  app.main.post(
-                      () -> {
-                        if (isDestroyed()) return;
-                        savedKeys.remove(item.key);
-                        items.remove(item);
-                        if (items.isEmpty()) {
-                          finish();
-                          return;
-                        }
-                        index = Math.min(index, items.size() - 1);
-                        showItem();
-                        toast(getString(R.string.file_deleted));
-                      });
-                } catch (Exception e) {
-                  app.main.post(() -> toast(getString(R.string.error_delete)));
-                }
-              });
-        });
+    remove.setOnClickListener(v -> {
+      dialog.dismiss();
+      removeSaved(item, canTrash);
+    });
     dialog.show();
+  }
+
+  private void removeSaved(MediaItem item, boolean canTrash) {
+    removing = true;
+    trashButton.setEnabled(false);
+    app.io.execute(
+        () -> {
+          try {
+            if (canTrash && Build.VERSION.SDK_INT >= 30) app.repository.trashSaved(item);
+            else app.repository.deleteSaved(item);
+            app.main.post(
+                () -> {
+                  if (!trashActionFinished()) return;
+                  savedKeys.remove(item.key);
+                  if (discardUnavailableSaved() && !isFinishing()) {
+                    restorePosition = 0;
+                    showItem();
+                  }
+                  toast(getString(canTrash ? R.string.moved_to_trash : R.string.file_deleted));
+                });
+          } catch (SecurityException e) {
+            app.main.post(
+                () -> {
+                  if (!trashActionFinished()) return;
+                  if (canTrash && Build.VERSION.SDK_INT >= 30) requestTrash(item);
+                  else toast(getString(R.string.error_delete));
+                });
+          } catch (Exception e) {
+            app.main.post(
+                () -> {
+                  if (trashActionFinished()) toast(getString(R.string.error_delete));
+                });
+          }
+        });
+  }
+
+  private boolean trashActionFinished() {
+    if (isFinishing() || isDestroyed()) return false;
+    removing = false;
+    trashButton.setEnabled(true);
+    return true;
+  }
+
+  @androidx.annotation.RequiresApi(30)
+  private void requestTrash(MediaItem item) {
+    try {
+      PendingIntent request =
+          MediaStore.createTrashRequest(
+              getContentResolver(), Collections.singletonList(item.uri), true);
+      startIntentSenderForResult(request.getIntentSender(), TRASH_MEDIA, null, 0, 0, 0);
+    } catch (IntentSender.SendIntentException | RuntimeException e) {
+      toast(getString(R.string.error_delete));
+    }
+  }
+
+  @Override
+  protected void onActivityResult(int request, int result, Intent data) {
+    super.onActivityResult(request, result, data);
+    if (request == TRASH_MEDIA && result == RESULT_OK) {
+      refreshSavedState();
+      toast(getString(R.string.moved_to_trash));
+    }
   }
 
   private void toast(String text) {

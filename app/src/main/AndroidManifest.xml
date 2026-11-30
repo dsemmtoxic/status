@@ -12,13 +12,13 @@
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         tools:targetApi="33"
-        android:label="@string/app_name"
+        android:label="@string/launcher_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:localeConfig="@xml/locales_config"
         android:theme="@style/AppTheme">
-        <activity android:name=".ViewerActivity" android:exported="false" />
+        <activity android:name=".ViewerActivity" android:exported="false" android:theme="@style/AppThemeDark" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

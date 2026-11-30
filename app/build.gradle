@@ -20,8 +20,8 @@ android {
         applicationId 'com.toxic.status'
         minSdk 24
         targetSdk 36
-        versionCode 4
-        versionName '1.3'
+        versionCode 8
+        versionName '1.7'
         testInstrumentationRunner 'com.toxic.status.SmokeInstrumentation'
     }
     signingConfigs {
@@ -36,6 +36,12 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (providers.gradleProperty('statusTestBuild').isPresent()) {
+                applicationIdSuffix '.teste17'
+                resValue 'string', 'launcher_name', 'Status Download (teste 1.7)'
+            }
+        }
         release {
             if (signingEnabled) signingConfig signingConfigs.release
             minifyEnabled true
@@ -53,6 +59,7 @@ android {
 dependencies {
     implementation 'androidx.core:core:1.16.0'
     implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.2.0'
     implementation 'androidx.viewpager2:viewpager2:1.1.0'
     implementation 'androidx.exifinterface:exifinterface:1.4.1'
     implementation 'androidx.media3:media3-exoplayer:1.8.0'

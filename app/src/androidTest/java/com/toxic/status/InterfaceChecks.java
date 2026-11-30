@@ -6,13 +6,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
+import android.graphics.drawable.BitmapDrawable;
 import android.media.MediaMetadataRetriever;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.LocaleList;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
-import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.TextView;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -20,6 +22,8 @@ import androidx.viewpager2.widget.ViewPager2;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.Callable;
 
 /**
@@ -63,6 +67,7 @@ final class InterfaceChecks {
   private void check(boolean okay, String message) {
     if (!okay) throw new AssertionError(message);
     report.append("PASS ").append(message).append('\n');
+    android.util.Log.i("StatusChecks", message);
   }
 
   private Object field(Object target, String name) throws Exception {
@@ -141,6 +146,148 @@ final class InterfaceChecks {
     SystemClock.sleep(800);
   }
 
+  void runMediaUi() {
+    Bundle output = new Bundle();
+    int result = Activity.RESULT_OK;
+    try {
+      app = (SaverApp) getTargetContext().getApplicationContext();
+      activity =
+          (MainActivity)
+              startActivitySync(
+                  new Intent(app, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+      until(
+          () -> ui(() -> thumbnailVisible(0)),
+          "authorized WhatsApp photo visibly loads in the two-column grid");
+      List<MediaItem> photos = (List<MediaItem>) field(page(0), "items");
+      exported = app.repository.save(photos.get(0));
+      refresh();
+      until(() -> ui(this::firstPhotoHasBorder), "saved status gains a green border");
+      if (Build.VERSION.SDK_INT >= 30) {
+        int savedCount = ui(() -> grid(2).getAdapter().getItemCount());
+        SmokeInstrumentation.toggleTrash(app, exported, true);
+        until(
+            () ->
+                ui(
+                    () ->
+                        grid(2).getAdapter().getItemCount() == savedCount - 1
+                            && !firstPhotoHasBorder()),
+            "trash removes the saved row and border without opening the app again");
+        SmokeInstrumentation.toggleTrash(app, exported, false);
+        until(
+            () ->
+                ui(
+                    () ->
+                        grid(2).getAdapter().getItemCount() == savedCount && firstPhotoHasBorder()),
+            "restore returns the saved row and border without opening the app again");
+      }
+      ViewPager2 pager = (ViewPager2) field(activity, "pager");
+      runOnMainSync(() -> pager.setCurrentItem(1, false));
+      until(
+          () -> ui(() -> thumbnailVisible(1)), "authorized WhatsApp video thumbnail visibly loads");
+      verifyBatchSelection(pager);
+    } catch (Throwable e) {
+      report.append("FAIL ").append(android.util.Log.getStackTraceString(e));
+      result = Activity.RESULT_CANCELED;
+    } finally {
+      if (app != null && exported != null) {
+        try {
+          if (Build.VERSION.SDK_INT >= 30) SmokeInstrumentation.toggleTrash(app, exported, false);
+          app.repository.deleteSaved(exported);
+        } catch (Exception ignored) {
+        }
+      }
+      if (activity != null) runOnMainSync(activity::finish);
+    }
+    output.putString("stream", report.toString());
+    finish(result, output);
+  }
+
+  private void verifyBatchSelection(ViewPager2 pager) throws Exception {
+    Set<String> initiallySaved = app.repository.savedKeys();
+    View[] tabButtons = (View[]) field(activity, "tabButtons");
+    TextView save = (TextView) field(activity, "batchSave");
+    runOnMainSync(tabButtons[0]::performClick);
+    until(() -> ui(() -> pager.getCurrentItem() == 0 && pager.getScrollState() == ViewPager2.SCROLL_STATE_IDLE
+        && grid(0).findViewHolderForAdapterPosition(2) != null),
+        "selection test can see the next two unsaved images");
+    try {
+      View first = ui(() -> grid(0).findViewHolderForAdapterPosition(1).itemView);
+      View second = ui(() -> grid(0).findViewHolderForAdapterPosition(2).itemView);
+      float[] a = center(first), b = center(second);
+      long down = SystemClock.uptimeMillis();
+      touch(down, MotionEvent.ACTION_DOWN, a[0], a[1]);
+      try {
+        until(() -> ui(() -> (boolean) field(activity, "selecting")) && selectionCount() == 1,
+            "long press starts selection and marks the held media");
+        for (int i = 1; i <= 10; i++) {
+          touch(down, MotionEvent.ACTION_MOVE, a[0] + (b[0] - a[0]) * i / 10,
+              a[1] + (b[1] - a[1]) * i / 10);
+          SystemClock.sleep(30);
+        }
+      } finally {
+        touch(down, MotionEvent.ACTION_UP, b[0], b[1]);
+      }
+      until(() -> ui(() -> second.isSelected()) && selectionCount() >= 2,
+          "moving the held finger marks another card in the same gesture");
+      int count = selectionCount();
+      runOnMainSync(second::performClick);
+      until(() -> ui(() -> !second.isSelected()) && selectionCount() == count - 1,
+          "tapping a selected card removes it from the batch");
+      runOnMainSync(second::performClick);
+      until(() -> selectionCount() == count, "tapping again adds the card back");
+      runOnMainSync(tabButtons[1]::performClick);
+      until(() -> ui(() -> pager.getCurrentItem() == 1 && grid(1).findViewHolderForAdapterPosition(0) != null),
+          "selection stays active while opening Videos");
+      View clip = ui(() -> grid(1).findViewHolderForAdapterPosition(0).itemView);
+      runOnMainSync(clip::performClick);
+      until(() -> selectionCount() == count + 1, "the same batch contains photos and a video");
+      Set<String> expected = ui(() -> new HashSet<>((Set<String>) field(activity, "selectedKeys")));
+      runOnMainSync(save::performClick);
+      until(() -> app.repository.savedKeys().containsAll(expected)
+          && ui(() -> !(boolean) field(activity, "selecting")),
+          "one Save action writes the batch and closes selection");
+      check(app.repository.saved().stream().filter(item -> expected.contains(item.key)).count()
+          == expected.size(), "batch saving creates a single saved copy per selected item");
+    } finally {
+      for (MediaItem copy : app.repository.saved()) {
+        if (!initiallySaved.contains(copy.key)) app.repository.deleteSaved(copy);
+      }
+    }
+  }
+
+  private int selectionCount() throws Exception {
+    return ui(() -> ((Set<?>) field(activity, "selectedKeys")).size());
+  }
+
+  private float[] center(View card) throws Exception {
+    return ui(() -> {
+      int[] xy = new int[2];
+      card.getLocationOnScreen(xy);
+      return new float[] {xy[0] + card.getWidth() / 2f, xy[1] + card.getHeight() / 2f};
+    });
+  }
+
+  private void touch(long down, int action, float x, float y) {
+    MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+    sendPointerSync(event);
+    event.recycle();
+  }
+
+  private boolean thumbnailVisible(int pageIndex) throws Exception {
+    RecyclerView.ViewHolder holder = grid(pageIndex).findViewHolderForAdapterPosition(0);
+    if (holder == null) return false;
+    ImageView preview = (ImageView) field(holder, "preview");
+    return preview.isShown()
+        && preview.getWidth() > 0
+        && preview.getAlpha() == 1
+        && preview.getDrawable() instanceof BitmapDrawable;
+  }
+
+  private boolean firstPhotoHasBorder() throws Exception {
+    RecyclerView.ViewHolder holder = grid(0).findViewHolderForAdapterPosition(0);
+    return holder != null && holder.itemView.getForeground() != null;
+  }
+
   void run() {
     runner.waitForIdleSync();
     Bundle output = new Bundle();
@@ -185,6 +332,19 @@ final class InterfaceChecks {
               startActivitySync(
                   new Intent(app, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
       until(() -> ui(() -> grid(0).getAdapter().getItemCount() >= 8), "multi-row image grid loads");
+      until(
+          () ->
+              ui(
+                  () -> {
+                    RecyclerView.ViewHolder first = grid(0).findViewHolderForAdapterPosition(0);
+                    if (first == null) return false;
+                    ImageView preview = (ImageView) field(first, "preview");
+                    return preview.isShown()
+                        && preview.getWidth() > 0
+                        && preview.getAlpha() == 1
+                        && preview.getDrawable() instanceof BitmapDrawable;
+                  }),
+          "image thumbnail draws in the classic grid");
       check(
           ui(() -> activity.getResources().getConfiguration().getLocales().get(0).getLanguage())
               .equals(
@@ -199,6 +359,15 @@ final class InterfaceChecks {
       until(() -> ui(() -> pager.getCurrentItem() == 1), "left swipe opens Videos");
       until(() -> ui(() -> grid(1).getChildCount() > 0), "video thumbnails load");
       RecyclerView.ViewHolder videoHolder = ui(() -> grid(1).findViewHolderForAdapterPosition(0));
+      ImageView videoPreview = (ImageView) field(videoHolder, "preview");
+      until(
+          () ->
+              ui(
+                  () ->
+                      videoPreview.isShown()
+                          && videoPreview.getAlpha() == 1
+                          && videoPreview.getDrawable() instanceof BitmapDrawable),
+          "video thumbnail draws in the grid");
       TextView duration = (TextView) field(videoHolder, "duration");
       until(() -> ui(() -> duration.getVisibility() == View.VISIBLE), "video duration is visible");
       List<MediaItem> videos = (List<MediaItem>) field(page(1), "items");
@@ -260,8 +429,29 @@ final class InterfaceChecks {
           ui(() -> photoHolder.itemView.getForeground() != null),
           "saved status has a green border");
       check(
-          ui(() -> ((FrameLayout) photoHolder.itemView).getChildCount() == 3),
+          ui(() -> ((View) field(photoHolder, "selectionMark")).getVisibility() != View.VISIBLE),
           "saved status adds no badge, checkmark or label");
+      if (Build.VERSION.SDK_INT >= 30) {
+        int countBeforeTrash = ui(() -> grid(2).getAdapter().getItemCount());
+        SmokeInstrumentation.toggleTrash(app, exported, true);
+        until(
+            () ->
+                ui(
+                    () ->
+                        grid(2).getAdapter().getItemCount() == countBeforeTrash - 1
+                            && grid(0).findViewHolderForAdapterPosition(0).itemView.getForeground()
+                                == null),
+            "external trash hides the saved row and its image border automatically");
+        SmokeInstrumentation.toggleTrash(app, exported, false);
+        until(
+            () ->
+                ui(
+                    () ->
+                        grid(2).getAdapter().getItemCount() == countBeforeTrash
+                            && grid(0).findViewHolderForAdapterPosition(0).itemView.getForeground()
+                                != null),
+            "external restore brings back the saved row and border automatically");
+      }
       app.repository.deleteSaved(exported);
       exported = null;
       refresh();
@@ -288,6 +478,7 @@ final class InterfaceChecks {
         storage.edit().putString("tree0", originalTree).commit();
       if (app != null && exported != null)
         try {
+          if (Build.VERSION.SDK_INT >= 30) SmokeInstrumentation.toggleTrash(app, exported, false);
           app.repository.deleteSaved(exported);
         } catch (Exception ignored) {
         }

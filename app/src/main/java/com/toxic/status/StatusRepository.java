@@ -1,6 +1,7 @@
 package com.toxic.status;
 
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -11,10 +12,12 @@ import android.database.sqlite.SQLiteOpenHelper;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.webkit.MimeTypeMap;
 import androidx.core.content.FileProvider;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -27,11 +30,8 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.json.JSONArray;
@@ -67,164 +67,92 @@ public final class StatusRepository {
     return false;
   }
 
-  public void connect(int source, Uri tree) throws Exception {
-    List<Uri> statuses = findStatuses(tree, source);
-    String path = DocumentsContract.getTreeDocumentId(tree).toLowerCase(Locale.ROOT);
-    String name = documentName(root(tree));
-    if (statuses.isEmpty()
-        && !"WhatsApp".equalsIgnoreCase(name)
-        && !"WhatsApp Business".equalsIgnoreCase(name)
-        && !"com.whatsapp".equalsIgnoreCase(name)
-        && !"com.whatsapp.w4b".equalsIgnoreCase(name)
-        && !(path.contains("/whatsapp/") || path.contains("/whatsapp business/")))
+  public void connect(int source, Uri tree) throws IOException {
+    WhatsAppFolders.Discovery folders = new WhatsAppFolders(resolver, source).discover(tree);
+    if (!folders.recognized()) {
       throw new IOException(AppLanguages.text(context, R.string.error_wrong_folder));
+    }
+    Uri previous = tree(source);
     prefs.edit().putString("tree" + source, tree.toString()).apply();
-  }
-
-  /** Start at the app folder, so one grant includes existing and future WhatsApp accounts. */
-  static Uri initialFolder(int source) {
-    String path = Build.VERSION.SDK_INT >= 29 ? "Android/media/" : "";
-    path += source == 0 ? "com.whatsapp/WhatsApp" : "com.whatsapp.w4b/WhatsApp Business";
-    if (Build.VERSION.SDK_INT < 29) path = source == 0 ? "WhatsApp" : "WhatsApp Business";
-    return DocumentsContract.buildDocumentUri(
-        "com.android.externalstorage.documents", "primary:" + path);
-  }
-
-  private Uri root(Uri tree) {
-    return DocumentsContract.buildDocumentUriUsingTree(
-        tree, DocumentsContract.getTreeDocumentId(tree));
-  }
-
-  private String documentName(Uri uri) throws IOException {
-    try (Cursor c = resolver.query(uri, DOC_COLUMNS, null, null, null)) {
-      if (c != null && c.moveToFirst()) return c.getString(1);
-    }
-    throw new IOException(AppLanguages.text(context, R.string.error_folder_unavailable));
-  }
-
-  private Uri childrenUri(Uri directory) {
-    return DocumentsContract.buildChildDocumentsUriUsingTree(
-        directory, DocumentsContract.getDocumentId(directory));
-  }
-
-  /** Visits only known layouts; no recursive scan of unrelated phone folders. */
-  private final class FolderScan {
-    private final Map<Uri, Map<String, Uri>> cache = new LinkedHashMap<>();
-    private final Set<Uri> matches = new LinkedHashSet<>();
-
-    Map<String, Uri> directories(Uri directory) throws IOException {
-      if (cache.containsKey(directory)) return cache.get(directory);
-      Map<String, Uri> result = new LinkedHashMap<>();
-      try (Cursor c = resolver.query(childrenUri(directory), DOC_COLUMNS, null, null, null)) {
-        if (c == null)
-          throw new IOException(AppLanguages.text(context, R.string.error_folder_read));
-        while (c.moveToNext()) {
-          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)))
-            result.put(
-                c.getString(1).toLowerCase(Locale.ROOT),
-                DocumentsContract.buildDocumentUriUsingTree(directory, c.getString(0)));
-        }
-      }
-      cache.put(directory, result);
-      return result;
-    }
-
-    Uri follow(Uri directory, String... names) throws IOException {
-      Uri current = directory;
-      for (String name : names) {
-        if (current == null) return null;
-        current = directories(current).get(name.toLowerCase(Locale.ROOT));
-      }
-      return current;
-    }
-
-    void media(Uri directory) throws IOException {
-      if (directory == null) return;
-      Uri direct = follow(directory, ".Statuses");
-      Uri nested = follow(directory, "Media", ".Statuses");
-      if (direct != null) matches.add(direct);
-      if (nested != null) matches.add(nested);
-    }
-
-    void accounts(Uri directory) throws IOException {
-      if (directory == null) return;
-      for (Uri account : directories(directory).values()) {
-        try {
-          media(account);
-        } catch (IOException | SecurityException ignored) {
-          // One unavailable account must not hide statuses from the others.
-        }
+    if (previous != null && !previous.equals(tree) && !previous.equals(tree(1 - source))) {
+      try {
+        resolver.releasePersistableUriPermission(
+            previous, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      } catch (SecurityException ignored) {
+        // A moved or deleted folder may already have lost the previous permission.
       }
     }
-
-    void whatsapp(Uri directory) throws IOException {
-      if (directory == null) return;
-      media(directory);
-      accounts(follow(directory, "accounts"));
-    }
-  }
-
-  private List<Uri> findStatuses(Uri tree, int source) throws IOException {
-    Uri directory = root(tree);
-    String name = documentName(directory);
-    FolderScan scan = new FolderScan();
-    if (".Statuses".equalsIgnoreCase(name)) scan.matches.add(directory);
-    else {
-      scan.whatsapp(directory);
-      if ("accounts".equalsIgnoreCase(name)) scan.accounts(directory);
-      String appName = source == 0 ? "WhatsApp" : "WhatsApp Business";
-      String packageName = source == 0 ? "com.whatsapp" : "com.whatsapp.w4b";
-      scan.whatsapp(scan.follow(directory, appName));
-      scan.whatsapp(scan.follow(directory, packageName, appName));
-      scan.whatsapp(scan.follow(directory, "Android", "media", packageName, appName));
-    }
-    return new ArrayList<>(scan.matches);
   }
 
   public List<MediaItem> statuses(int source) throws Exception {
     ArrayList<MediaItem> items = new ArrayList<>();
-    if (!connected(source)) return items;
-    List<Uri> directories = findStatuses(tree(source), source);
+    Uri tree = tree(source);
+    if (tree == null) return items;
+    if (!connected(source)) throw new SecurityException("WhatsApp folder permission was revoked");
+
+    WhatsAppFolders.Discovery folders = new WhatsAppFolders(resolver, source).discover(tree);
+    if (!folders.recognized()) throw new IOException("The granted WhatsApp folder is unavailable");
+    Set<String> seen = new HashSet<>();
     Exception failure = null;
-    int read = 0;
-    for (Uri directory : directories) {
-      try (Cursor c = resolver.query(childrenUri(directory), DOC_COLUMNS, null, null, null)) {
-        if (c == null)
-          throw new IOException(AppLanguages.text(context, R.string.error_status_read));
-        read++;
+    int directoriesRead = 0;
+    for (Uri directory : folders.directories()) {
+      try (Cursor c =
+          resolver.query(WhatsAppFolders.childrenUri(directory), DOC_COLUMNS, null, null, null)) {
+        if (c == null) throw new IOException("Could not read the status directory");
         while (c.moveToNext()) {
-          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) continue;
-          String name = c.getString(1), mime = normalizedMime(c.getString(2), c.getString(1));
-          if (name == null || name.startsWith(".") || mime == null) continue;
+          String id = c.getString(0), name = c.getString(1), type = c.getString(2);
+          if (id == null
+              || name == null
+              || name.trim().isEmpty()
+              || name.startsWith(".")
+              || DocumentsContract.Document.MIME_TYPE_DIR.equals(type)) continue;
+          String mime = normalizedMime(type, name);
+          if (mime == null || !seen.add(id)) continue;
+
+          Uri uri = DocumentsContract.buildDocumentUriUsingTree(directory, id);
           long modified = c.getLong(3), size = c.isNull(4) ? -1 : c.getLong(4);
-          if (size == 0) continue;
-          Uri uri = DocumentsContract.buildDocumentUriUsingTree(directory, c.getString(0));
+          if (size == 0) {
+            // Some document providers report zero while the actual file size is unknown.
+            try (ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "r")) {
+              if (file == null || file.getStatSize() == 0) continue;
+              size = file.getStatSize();
+            } catch (IOException | SecurityException | IllegalArgumentException e) {
+              continue;
+            }
+          }
           String key = fingerprint(source + "|" + name + "|" + modified + "|" + size);
           items.add(new MediaItem(uri, name, mime, modified, size, key, false));
         }
-      } catch (IOException | SecurityException e) {
+        directoriesRead++;
+      } catch (IOException | SecurityException | IllegalArgumentException e) {
         failure = e;
       }
     }
-    if (!directories.isEmpty() && read == 0 && failure != null) throw failure;
+    if (directoriesRead == 0 && failure != null) throw failure;
     items.sort(
         Comparator.comparingLong((MediaItem i) -> i.modified)
             .reversed()
-            .thenComparing(i -> i.name));
+            .thenComparing(i -> i.name)
+            .thenComparing(i -> i.uri.toString()));
     return items;
   }
 
   static String normalizedMime(String mime, String name) {
-    String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
-    if (n.endsWith(".mp4")) return "video/mp4";
-    if (n.endsWith(".3gp")) return "video/3gpp";
-    if (n.endsWith(".webm")) return "video/webm";
-    if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
-    if (n.endsWith(".png")) return "image/png";
-    if (n.endsWith(".webp")) return "image/webp";
-    if (n.endsWith(".gif")) return "image/gif";
-    if (mime != null && (mime.startsWith("image/") || mime.startsWith("video/"))) return mime;
-    return null;
+    String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+    if (lower.endsWith(".tmp") || lower.endsWith(".partial") || lower.endsWith(".pending")) {
+      return null;
+    }
+    int dot = lower.lastIndexOf('.');
+    if (dot >= 0) {
+      String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(lower.substring(dot + 1));
+      if (isMediaMime(type)) return type;
+    }
+    mime = mime == null ? null : mime.toLowerCase(Locale.ROOT);
+    return isMediaMime(mime) ? mime : null;
+  }
+
+  private static boolean isMediaMime(String type) {
+    return type != null && (type.startsWith("image/") || type.startsWith("video/"));
   }
 
   private static String fingerprint(String value) throws Exception {
@@ -235,38 +163,178 @@ public final class StatusRepository {
     return result.toString();
   }
 
-  public List<MediaItem> saved() {
-    ArrayList<MediaItem> items = new ArrayList<>();
-    ArrayList<String> missing = new ArrayList<>();
-    try (Cursor c =
-        db.getReadableDatabase().query("saved", null, null, null, null, null, "saved_at DESC")) {
-      while (c.moveToNext()) {
-        Uri uri = Uri.parse(c.getString(c.getColumnIndexOrThrow("uri")));
-        String key = c.getString(c.getColumnIndexOrThrow("source_key"));
-        if (!exists(uri)) {
-          missing.add(key);
-          continue;
-        }
-        items.add(
-            new MediaItem(
-                uri,
-                c.getString(c.getColumnIndexOrThrow("name")),
-                c.getString(c.getColumnIndexOrThrow("mime")),
-                c.getLong(c.getColumnIndexOrThrow("saved_at")),
-                c.getLong(c.getColumnIndexOrThrow("size")),
-                key,
-                true));
-      }
+  private enum SavedState {
+    AVAILABLE,
+    TRASHED,
+    MISSING,
+    UNAVAILABLE
+  }
+
+  private record SavedCopy(MediaItem item, SavedState state) {}
+
+  public synchronized List<MediaItem> saved() {
+    List<MediaItem> items = new ArrayList<>();
+    for (MediaItem record : savedRecords(null, null)) {
+      SavedCopy copy = resolveSavedCopy(record);
+      if (copy.state() == SavedState.AVAILABLE) items.add(copy.item());
     }
-    for (String key : missing)
-      db.getWritableDatabase().delete("saved", "source_key=?", new String[] {key});
     return items;
   }
 
   public Set<String> savedKeys() {
-    HashSet<String> keys = new HashSet<>();
-    for (MediaItem i : saved()) keys.add(i.key);
+    Set<String> keys = new HashSet<>();
+    for (MediaItem item : saved()) keys.add(item.key);
     return keys;
+  }
+
+  private List<MediaItem> savedRecords(String selection, String[] args) {
+    List<MediaItem> records = new ArrayList<>();
+    try (Cursor c =
+        db.getReadableDatabase()
+            .query("saved", null, selection, args, null, null, "saved_at DESC")) {
+      while (c.moveToNext()) {
+        records.add(
+            new MediaItem(
+                Uri.parse(c.getString(c.getColumnIndexOrThrow("uri"))),
+                c.getString(c.getColumnIndexOrThrow("name")),
+                c.getString(c.getColumnIndexOrThrow("mime")),
+                c.getLong(c.getColumnIndexOrThrow("saved_at")),
+                c.getLong(c.getColumnIndexOrThrow("size")),
+                c.getString(c.getColumnIndexOrThrow("source_key")),
+                true,
+                c.getLong(c.getColumnIndexOrThrow("media_timestamp"))));
+      }
+    }
+    return records;
+  }
+
+  private SavedCopy resolveSavedCopy(MediaItem record) {
+    SavedState state = savedState(record.uri);
+    if (state == SavedState.MISSING && Build.VERSION.SDK_INT >= 29 && inMediaStore(record.uri)) {
+      Uri restored = findRestoredUri(record);
+      if (restored != null && savedState(restored) == SavedState.AVAILABLE) {
+        ContentValues values = new ContentValues();
+        values.put("uri", restored.toString());
+        db.getWritableDatabase().update("saved", values, "source_key=?", new String[] {record.key});
+        return new SavedCopy(
+            new MediaItem(
+                restored,
+                record.name,
+                record.mime,
+                record.modified,
+                record.size,
+                record.key,
+                true,
+                record.mediaTimestamp),
+            SavedState.AVAILABLE);
+      }
+    }
+    // Keep the record even without a visible copy so a gallery restore can bring it back.
+    return new SavedCopy(record, state);
+  }
+
+  private SavedState savedState(Uri uri) {
+    if (Build.VERSION.SDK_INT >= 29 && inMediaStore(uri)) {
+      boolean hasTrash = Build.VERSION.SDK_INT >= 30;
+      Bundle args = new Bundle();
+      if (hasTrash) {
+        args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE);
+        args.putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE);
+      }
+      String[] columns =
+          hasTrash
+              ? new String[] {
+                MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.IS_TRASHED
+              }
+              : new String[] {
+                MediaStore.MediaColumns.IS_PENDING,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH
+              };
+      try (Cursor c = resolver.query(uri, columns, args, null)) {
+        if (c == null) return SavedState.UNAVAILABLE;
+        if (!c.moveToFirst()) return SavedState.MISSING;
+        if (hasTrash && c.getInt(3) != 0) return SavedState.TRASHED;
+        String name = c.getString(1), path = c.getString(2);
+        if (c.getInt(0) != 0
+            || (name != null && name.startsWith("."))
+            || (path != null && (path.startsWith(".") || path.contains("/.")))) {
+          return SavedState.UNAVAILABLE;
+        }
+      } catch (RuntimeException e) {
+        return SavedState.UNAVAILABLE;
+      }
+    }
+    return exists(uri) ? SavedState.AVAILABLE : SavedState.MISSING;
+  }
+
+  private static boolean inMediaStore(Uri uri) {
+    return MediaStore.AUTHORITY.equals(uri.getAuthority());
+  }
+
+  static boolean supportsTrash(MediaItem item) {
+    return Build.VERSION.SDK_INT >= 30 && item.saved && inMediaStore(item.uri);
+  }
+
+  @androidx.annotation.RequiresApi(29)
+  private Uri findRestoredUri(MediaItem record) {
+    // Some galleries reinsert a restored file under a new MediaStore ID.
+    Uri collection = mediaCollection(record.video);
+    String directory = savedDirectory(record.video);
+    String selection =
+        MediaStore.MediaColumns.DISPLAY_NAME
+            + "=? AND ("
+            + MediaStore.MediaColumns.RELATIVE_PATH
+            + "=? OR "
+            + MediaStore.MediaColumns.RELATIVE_PATH
+            + "=?)";
+    try (Cursor c =
+        resolver.query(
+            collection,
+            new String[] {MediaStore.MediaColumns._ID},
+            selection,
+            new String[] {record.name, directory + "/", directory},
+            null)) {
+      return c != null && c.moveToFirst()
+          ? ContentUris.withAppendedId(collection, c.getLong(0))
+          : null;
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  private static String savedDirectory(boolean video) {
+    return (video ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES)
+        + "/Whats Saver Status";
+  }
+
+  @androidx.annotation.RequiresApi(29)
+  private static Uri mediaCollection(boolean video) {
+    return video
+        ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        : MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+  }
+
+  @androidx.annotation.RequiresApi(30)
+  synchronized void trashSaved(MediaItem item) throws IOException {
+    if (!supportsTrash(item)
+        || savedRecords("source_key=? AND uri=?", new String[] {item.key, item.uri.toString()})
+            .isEmpty()) {
+      throw new IOException(AppLanguages.text(context, R.string.error_delete));
+    }
+    if (!setTrashed(item.uri, true) && savedState(item.uri) != SavedState.TRASHED) {
+      throw new IOException(AppLanguages.text(context, R.string.error_delete));
+    }
+  }
+
+  @androidx.annotation.RequiresApi(30)
+  private boolean setTrashed(Uri uri, boolean trashed) {
+    ContentValues values = new ContentValues();
+    values.put(MediaStore.MediaColumns.IS_TRASHED, trashed ? 1 : 0);
+    Bundle args = new Bundle();
+    args.putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE);
+    return resolver.update(uri, values, args) > 0;
   }
 
   private boolean exists(Uri uri) {
@@ -279,7 +347,20 @@ public final class StatusRepository {
 
   public synchronized MediaItem save(MediaItem item) throws Exception {
     if (item.saved) return item;
-    for (MediaItem saved : saved()) if (saved.key.equals(item.key)) return saved;
+    List<MediaItem> records = savedRecords("source_key=?", new String[] {item.key});
+    if (!records.isEmpty()) {
+      SavedCopy previous = resolveSavedCopy(records.get(0));
+      if (previous.state() == SavedState.AVAILABLE) return previous.item();
+      if (Build.VERSION.SDK_INT >= 30 && previous.state() == SavedState.TRASHED) {
+        if (!setTrashed(previous.item().uri, false)) {
+          throw new IOException(AppLanguages.text(context, R.string.error_save_complete));
+        }
+        return previous.item();
+      }
+      if (previous.state() == SavedState.UNAVAILABLE) {
+        throw new IOException(AppLanguages.text(context, R.string.error_file_unavailable));
+      }
+    }
     String extension = extension(item.mime);
     String name =
         "WhatsSaver_" + System.currentTimeMillis() + "_" + item.key.substring(0, 8) + extension;
@@ -290,16 +371,9 @@ public final class StatusRepository {
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         values.put(MediaStore.MediaColumns.MIME_TYPE, item.mime);
-        values.put(
-            MediaStore.MediaColumns.RELATIVE_PATH,
-            (item.video ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES)
-                + "/Whats Saver Status");
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, savedDirectory(item.video));
         values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-        Uri collection =
-            item.video
-                ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                : MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-        destination = resolver.insert(collection, values);
+        destination = resolver.insert(mediaCollection(item.video), values);
         if (destination == null)
           throw new IOException(AppLanguages.text(context, R.string.error_create_file));
       } else {
@@ -339,12 +413,17 @@ public final class StatusRepository {
       record.put("name", name);
       record.put("mime", item.mime);
       record.put("saved_at", now);
+      record.put("media_timestamp", item.mediaTimestamp);
       record.put("size", written);
-      db.getWritableDatabase().insertOrThrow("saved", null, record);
+      long row =
+          db.getWritableDatabase()
+              .insertWithOnConflict("saved", null, record, SQLiteDatabase.CONFLICT_REPLACE);
+      if (row < 0) throw new IOException(AppLanguages.text(context, R.string.error_save_complete));
       if (legacy != null)
         MediaScannerConnection.scanFile(
             context, new String[] {legacy.getAbsolutePath()}, new String[] {item.mime}, null);
-      return new MediaItem(destination, name, item.mime, now, written, item.key, true);
+      return new MediaItem(
+          destination, name, item.mime, now, written, item.key, true, item.mediaTimestamp);
     } catch (Exception e) {
       if (legacy != null) legacy.delete();
       else if (destination != null)
@@ -407,14 +486,8 @@ public final class StatusRepository {
   }
 
   static String extension(String mime) {
-    return switch (mime) {
-      case "video/3gpp" -> ".3gp";
-      case "video/webm" -> ".webm";
-      case "image/png" -> ".png";
-      case "image/webp" -> ".webp";
-      case "image/gif" -> ".gif";
-      default -> mime.startsWith("video/") ? ".mp4" : ".jpg";
-    };
+    String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+    return extension == null ? mime.startsWith("video/") ? ".mp4" : ".jpg" : "." + extension;
   }
 
   public String writeSession(List<MediaItem> items) throws Exception {
@@ -456,17 +529,22 @@ public final class StatusRepository {
 
   private static final class SavedDb extends SQLiteOpenHelper {
     SavedDb(Context context) {
-      super(context, "saved.db", null, 1);
+      super(context, "saved.db", null, 2);
     }
 
     @Override
     public void onCreate(SQLiteDatabase db) {
       db.execSQL(
           "CREATE TABLE saved (source_key TEXT PRIMARY KEY, uri TEXT NOT NULL, name TEXT NOT NULL,"
-              + " mime TEXT NOT NULL, saved_at INTEGER NOT NULL, size INTEGER NOT NULL)");
+              + " mime TEXT NOT NULL, saved_at INTEGER NOT NULL, size INTEGER NOT NULL,"
+              + " media_timestamp INTEGER NOT NULL DEFAULT 0)");
     }
 
     @Override
-    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {}
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+      if (oldVersion < 2) {
+        db.execSQL("ALTER TABLE saved ADD COLUMN media_timestamp INTEGER NOT NULL DEFAULT 0");
+      }
+    }
   }
 }

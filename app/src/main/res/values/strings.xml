@@ -11,7 +11,6 @@
     <string name="empty_saved_body">Open a status and tap the download arrow to save it.</string>
     <string name="access_title">Access your statuses</string>
     <string name="access_body">Allow access to WhatsApp once. The app finds your accounts and statuses automatically.</string>
-    <string name="empty_status_title">No statuses yet</string>
     <string name="empty_status_body">View statuses in WhatsApp, then come back here.</string>
     <string name="allow_access">Allow access</string>
     <string name="open_whatsapp">Open WhatsApp</string>
@@ -29,15 +28,12 @@
     <string name="system_language">Device language</string>
     <string name="about_body">Version %1$s\n\nYour files are processed only on your device.\n\nIndependent app, not affiliated with WhatsApp or Meta.</string>
     <string name="help_title">How it works</string>
-    <string name="help_body">1. View statuses in WhatsApp.\n\n2. Tap Allow access and confirm access to the WhatsApp folder. Accounts are found automatically.\n\n3. Open a status and tap the download arrow to save it.\n\nSwipe left or right to switch tabs.\n\nIf Android opens another folder, select WhatsApp inside Android › media › com.whatsapp. You do not need to find accounts or .Statuses.\n\nTo use WhatsApp Business, change Source in the menu.</string>
+    <string name="help_body">Open statuses in WhatsApp and return to refresh the list.\n\nWhen granting access, choose WhatsApp inside Android › media › com.whatsapp. For Business, choose WhatsApp Business inside Android › media › com.whatsapp.w4b. On older devices these folders may be at the root of internal storage.\n\nThe app finds accounts and the .Statuses directory inside the authorized folder.</string>
     <string name="error_access_expired">Folder access expired. Allow access again.</string>
     <string name="error_status_read">Could not read statuses. Refresh or allow folder access again.</string>
     <string name="error_picker_unavailable">The Android folder picker is unavailable.</string>
     <string name="error_persist_permission">Could not keep the folder permission. Allow access again.</string>
-    <string name="error_folder_access">Could not access this folder. Select WhatsApp and try again.</string>
     <string name="error_wrong_folder">This is not the WhatsApp folder. Tap Allow access and try again.</string>
-    <string name="error_folder_unavailable">The folder is unavailable. Allow access again.</string>
-    <string name="error_folder_read">Could not read the WhatsApp folder.</string>
     <string name="error_whatsapp_missing">The selected WhatsApp app is not installed.</string>
     <string name="error_open_file">Could not open this file. Refresh the list.</string>
     <string name="error_file_gone">This file is no longer available. Open it again from the list.</string>
@@ -47,18 +43,14 @@
     <string name="duration_description">Duration %1$s</string>
     <string name="viewer_unavailable">File unavailable\nTap to try again</string>
     <string name="back_to_grid">Back to grid</string>
-    <string name="media_options">Media options</string>
     <string name="pause_video">Pause video</string>
     <string name="play_video">Play video</string>
     <string name="video_progress">Video progress</string>
     <string name="share_media">Share media</string>
     <string name="save_to_gallery">Save to gallery</string>
-    <string name="reset_zoom">Reset zoom</string>
     <string name="status_label">Status</string>
-    <string name="viewer_status_title">Status %1$d</string>
-    <string name="viewer_video_title">Video %1$d</string>
-    <string name="seek_backward">− 5 seconds</string>
-    <string name="seek_forward">+ 5 seconds</string>
+    <string name="seek_backward">− %1$d seconds</string>
+    <string name="seek_forward">+ %1$d seconds</string>
     <string name="brightness_value">Brightness %1$d%%</string>
     <string name="volume_value">Volume %1$d%%</string>
     <string name="saving">Saving…</string>
@@ -67,10 +59,7 @@
     <string name="permission_storage">Allow storage access to save to the gallery.</string>
     <string name="error_no_share">No app is available for sharing.</string>
     <string name="error_share">Could not share this file.</string>
-    <string name="view_gestures">Viewer gestures</string>
     <string name="delete_saved">Delete saved file</string>
-    <string name="gestures_title">Viewer gestures</string>
-    <string name="gestures_body">Pinch: zoom in or out on images and videos.\n\nDouble-tap: zoom an image or the center of a video.\n\nSwipe up or down on the left: brightness, for images and videos.\n\nOn videos, swipe up or down on the right: volume. Double-tap the left or right edge to skip back or forward 5 seconds.\n\nWhen zoomed in, drag to move the image. Swipe sideways without zoom to change statuses.</string>
     <string name="delete_title">Delete this file?</string>
     <string name="delete_body">The saved file will be removed from the gallery and the app.</string>
     <string name="delete_file">Delete file</string>
@@ -83,4 +72,34 @@
     <string name="error_save_complete">Could not complete the download.</string>
     <string name="error_prepare_file">Could not prepare this file.</string>
     <string name="error_session">Session unavailable.</string>
+
+    <string name="error_saved_read">Could not load saved statuses.</string>
+    <string name="error_folder_choice">Select the %1$s folder in Android › media and confirm access.</string>
+    <string name="viewer_photo">Photo</string>
+    <string name="viewer_video">Video</string>
+    <string name="viewer_share">Share</string>
+    <string name="viewer_save">Save</string>
+    <string name="viewer_saved">Saved</string>
+    <string name="replay_video">Replay video</string>
+    <string name="viewer_position" translatable="false">%1$d / %2$d</string>
+    <item type="string" name="launcher_name" translatable="false">@string/app_name</item>
+    <string name="move_to_trash">Move to trash</string>
+    <string name="moved_to_trash">Moved to trash</string>
+    <string name="source_checking">Checking folder…</string>
+    <string name="source_access_pending">Folder access needed</string>
+    <string name="source_connected">Folder connected</string>
+    <string name="empty_images_title">No images yet</string>
+    <string name="empty_videos_title">No videos yet</string>
+    <string name="enable_dark_mode">Turn on dark mode</string>
+    <string name="enable_light_mode">Turn on light mode</string>
+    <string name="viewer_saved_date">Saved on %1$s at %2$s</string>
+    <string name="viewer_media_date" translatable="false">%1$s · %2$s</string>
+    <string name="select_media">Select media</string>
+    <string name="selected_count">Selected: %1$d</string>
+    <string name="batch_saved">Saved %1$d of %2$d to gallery.</string>
+    <string name="video_speed">Playback speed %1$s</string>
+    <string name="mute_video">Mute video</string>
+    <string name="unmute_video">Unmute video</string>
+    <string name="trash_title">Move to trash?</string>
+    <string name="trash_body">The saved copy will leave your gallery and Saved. You can restore it from your gallery trash.</string>
 </resources>
