@@ -85,8 +85,9 @@ final class ThumbnailLoader {
       view.setImageDrawable(null);
     } else {
       view.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-      view.setImageDrawable(
-          new Icons(item.video ? "video" : "image", Ui.colors(view.getContext()).muted()));
+      Context context = view.getContext();
+      view.setImageDrawable(new Icons(item.video ? "video" : "photos",
+          Ui.colors(context).muted(), Ui.dp(context, 31)));
     }
     workers.execute(
         () -> {

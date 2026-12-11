@@ -55,12 +55,24 @@ public final class StatusRepository {
   }
 
   public Uri tree(int source) {
+    Uri chosen = storedTree(source);
+    Uri other = storedTree(1 - source);
+    if (WhatsAppFolders.isSharedRoot(other) && !hasReadGrant(chosen) && hasReadGrant(other)) {
+      return other;
+    }
+    return chosen;
+  }
+
+  private Uri storedTree(int source) {
     String value = prefs.getString("tree" + source, null);
     return value == null ? null : Uri.parse(value);
   }
 
   public boolean connected(int source) {
-    Uri uri = tree(source);
+    return hasReadGrant(tree(source));
+  }
+
+  private boolean hasReadGrant(Uri uri) {
     if (uri == null) return false;
     for (UriPermission p : resolver.getPersistedUriPermissions())
       if (p.getUri().equals(uri) && p.isReadPermission()) return true;
@@ -72,9 +84,17 @@ public final class StatusRepository {
     if (!folders.recognized()) {
       throw new IOException(AppLanguages.text(context, R.string.error_wrong_folder));
     }
-    Uri previous = tree(source);
-    prefs.edit().putString("tree" + source, tree.toString()).apply();
-    if (previous != null && !previous.equals(tree) && !previous.equals(tree(1 - source))) {
+    Uri previous = storedTree(source);
+    Uri other = storedTree(1 - source);
+    SharedPreferences.Editor edit = prefs.edit().putString("tree" + source, tree.toString());
+    if (!hasReadGrant(other)) {
+      Uri shared = WhatsAppFolders.isSharedRoot(tree) ? tree : previous;
+      if (WhatsAppFolders.isSharedRoot(shared) && hasReadGrant(shared)) {
+        edit.putString("tree" + (1 - source), shared.toString());
+      }
+    }
+    edit.apply();
+    if (previous != null && !previous.equals(tree) && !previous.equals(storedTree(1 - source))) {
       try {
         resolver.releasePersistableUriPermission(
             previous, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -88,7 +108,7 @@ public final class StatusRepository {
     ArrayList<MediaItem> items = new ArrayList<>();
     Uri tree = tree(source);
     if (tree == null) return items;
-    if (!connected(source)) throw new SecurityException("WhatsApp folder permission was revoked");
+    if (!hasReadGrant(tree)) throw new SecurityException("WhatsApp folder permission was revoked");
 
     WhatsAppFolders.Discovery folders = new WhatsAppFolders(resolver, source).discover(tree);
     if (!folders.recognized()) throw new IOException("The granted WhatsApp folder is unavailable");
@@ -171,6 +191,26 @@ public final class StatusRepository {
   }
 
   private record SavedCopy(MediaItem item, SavedState state) {}
+
+  record RemovalResult(int removed, List<Uri> needsConsent) {}
+
+  RemovalResult removeSavedBatch(List<MediaItem> requested) {
+    int removed = 0;
+    List<Uri> needsConsent = new ArrayList<>();
+    for (MediaItem item : requested) {
+      boolean useTrash = supportsTrash(item);
+      try {
+        if (useTrash && Build.VERSION.SDK_INT >= 30) trashSaved(item);
+        else deleteSaved(item);
+        removed++;
+      } catch (SecurityException error) {
+        if (useTrash) needsConsent.add(item.uri);
+      } catch (Exception error) {
+        // A missing or inaccessible copy should not interrupt the other removals.
+      }
+    }
+    return new RemovalResult(removed, needsConsent);
+  }
 
   public synchronized List<MediaItem> saved() {
     List<MediaItem> items = new ArrayList<>();
@@ -318,14 +358,17 @@ public final class StatusRepository {
 
   @androidx.annotation.RequiresApi(30)
   synchronized void trashSaved(MediaItem item) throws IOException {
-    if (!supportsTrash(item)
-        || savedRecords("source_key=? AND uri=?", new String[] {item.key, item.uri.toString()})
-            .isEmpty()) {
+    if (!supportsTrash(item) || !indexedCopy(item)) {
       throw new IOException(AppLanguages.text(context, R.string.error_delete));
     }
     if (!setTrashed(item.uri, true) && savedState(item.uri) != SavedState.TRASHED) {
       throw new IOException(AppLanguages.text(context, R.string.error_delete));
     }
+  }
+
+  private boolean indexedCopy(MediaItem item) {
+    return item.saved && !savedRecords("source_key=? AND uri=?",
+        new String[] {item.key, item.uri.toString()}).isEmpty();
   }
 
   @androidx.annotation.RequiresApi(30)
@@ -448,7 +491,7 @@ public final class StatusRepository {
   }
 
   public synchronized void deleteSaved(MediaItem item) throws IOException {
-    if (!item.saved) return;
+    if (!indexedCopy(item)) throw new IOException(AppLanguages.text(context, R.string.error_delete));
     try {
       int removed = resolver.delete(item.uri, null, null);
       if (removed == 0 && exists(item.uri))

@@ -14,15 +14,20 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.text.format.DateFormat;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.inspector.WindowInspector;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -45,6 +50,7 @@ import java.util.List;
 import java.util.TimeZone;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Integration checks run in an emulator; no testing hooks ship in the application. */
 public final class SmokeInstrumentation extends Instrumentation {
@@ -434,6 +440,7 @@ public final class SmokeInstrumentation extends Instrumentation {
           });
       verifyEdgeResistance(stage, 1, 0);
       verifyPageTracking(stage);
+      verifyViewerControls(stage);
       swipe(
           stage,
           stage.getWidth() * .8f,
@@ -459,6 +466,13 @@ public final class SmokeInstrumentation extends Instrumentation {
           ui(() -> player.getRepeatMode() == Player.REPEAT_MODE_ONE),
           "video is configured to repeat automatically");
       verifyEdgeResistance(stage, -1, 1);
+      View detailsBar = (View) field(viewer, "top"), actionsBar = (View) field(viewer, "bottom");
+      long tap = SystemClock.uptimeMillis();
+      float middleX = stage.getWidth() / 2f, middleY = stage.getHeight() / 2f;
+      event(stage, tap, tap, MotionEvent.ACTION_DOWN, middleX, middleY);
+      event(stage, tap, tap + 55, MotionEvent.ACTION_UP, middleX, middleY);
+      waitFor(() -> ui(() -> detailsBar.isShown() && actionsBar.isShown()),
+          "a single tap reveals the media details and actions again");
       verifyTransport(player);
       AtomicBoolean repeated = new AtomicBoolean();
       Player.Listener loopCheck =
@@ -624,16 +638,21 @@ public final class SmokeInstrumentation extends Instrumentation {
               () ->
                   ((ColorDrawable) toolbar.getBackground()).getColor() == 0xff008476
                       && Ui.colors(activity).background() == Color.WHITE
-                      && toolbar.getChildCount() == 4),
+                      && toolbar.getChildCount() == 3),
           "toolbar has the classic green, the light gallery is white, and header actions are"
               + " compact");
+      TextView appTitle = (TextView) toolbar.getChildAt(0);
+      waitFor(() -> ui(() -> appTitle.getLayout() != null
+              && appTitle.getLayout().getLineCount() == 1
+              && appTitle.getLayout().getEllipsisCount(0) == 0),
+          "the full app name fits beside both header controls");
       TextView[] tabs = (TextView[]) field(activity, "tabs");
       waitFor(
           () ->
               ui(
                   () -> {
                     for (TextView label : tabs) {
-                      if (label.getLayout() == null || label.getLayout().getLineCount() == 0)
+                      if (label.getLayout() == null || label.getLayout().getLineCount() != 1)
                         return false;
                       for (int line = 0; line < label.getLayout().getLineCount(); line++) {
                         if (label.getLayout().getEllipsisCount(line) != 0) return false;
@@ -659,35 +678,39 @@ public final class SmokeInstrumentation extends Instrumentation {
       Object firstPage = ((Object[]) field(activity, "pages"))[0];
       SwipeRefreshLayout pull = (SwipeRefreshLayout) field(firstPage, "pullRefresh");
       waitFor(
-          () -> ui(() -> pull.isShown() && pull.getHeight() > 0),
-          "pull gesture has a laid-out page");
+          () -> ui(() -> {
+            int[] pageLocation = new int[2], pagerLocation = new int[2];
+            pull.getLocationOnScreen(pageLocation);
+            pager.getLocationOnScreen(pagerLocation);
+            return pull.isShown() && pull.getHeight() > 0 && pull.isEnabled()
+                && !pull.canChildScrollUp() && pageLocation[0] == pagerLocation[0];
+          }),
+          "pull gesture has a visible gallery at the top");
       int generation = ui(() -> (int) field(activity, "generation"));
-      ui(
-          () -> {
-            long start = SystemClock.uptimeMillis();
-            float x = pull.getWidth() / 2f;
-            float y = pull.getHeight() * .07f;
-            for (int i = 0; i <= 8; i++) {
-              int action = i == 0 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_MOVE;
-              MotionEvent motion =
-                  MotionEvent.obtain(
-                      start, start + 35 * i, action, x, y + pull.getHeight() * .66f * i / 8, 0);
-              pull.dispatchTouchEvent(motion);
-              motion.recycle();
-            }
-            MotionEvent up =
-                MotionEvent.obtain(
-                    start, start + 315, MotionEvent.ACTION_UP, x, y + pull.getHeight() * .66f, 0);
-            pull.dispatchTouchEvent(up);
-            up.recycle();
-            return null;
-          });
+      float[] pullPath = ui(() -> {
+        int[] location = new int[2];
+        pull.getLocationOnScreen(location);
+        return new float[] {location[0] + pull.getWidth() / 2f,
+            location[1] + pull.getHeight() * .08f, pull.getHeight() * .70f};
+      });
+      long start = SystemClock.uptimeMillis();
+      for (int i = 0; i <= 12; i++) {
+        int action = i == 0 ? MotionEvent.ACTION_DOWN
+            : i == 12 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE;
+        MotionEvent motion = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+            pullPath[0], pullPath[1] + pullPath[2] * i / 12, 0);
+        motion.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        sendPointerSync(motion);
+        motion.recycle();
+        pause(28);
+      }
       waitFor(
           () -> ui(() -> (int) field(activity, "generation") > generation),
           "pulling down and releasing triggers a new gallery refresh");
       waitFor(
           () -> ui(() -> !pull.isRefreshing() && !(boolean) field(activity, "loading")),
           "refresh indicator retracts when loading completes");
+      if (Build.VERSION.SDK_INT >= 29) verifyDirectChat(activity);
 
       View theme = activity.findViewById(R.id.theme_button);
       check(
@@ -730,6 +753,83 @@ public final class SmokeInstrumentation extends Instrumentation {
     }
   }
 
+  @androidx.annotation.RequiresApi(29)
+  private void verifyDirectChat(MainActivity activity) throws Exception {
+    check("5511912340000".equals(DirectChat.internationalNumber("(11) 91234-0000", true))
+            && "12025550162".equals(DirectChat.internationalNumber("00 1 (202) 555-0162", true))
+            && DirectChat.internationalNumber("123abc", false) == null
+            && DirectChat.internationalNumber("1234567890123456", false) == null,
+        "direct chat normalizes local Brazilian and explicit international numbers");
+    check(DirectChat.chatUri("12025550162", " ").getQueryParameter("text") == null,
+        "a message can be left blank");
+
+    AtomicReference<Intent> opened = new AtomicReference<>();
+    ActivityMonitor monitor = new ActivityMonitor() {
+      @Override
+      public ActivityResult onStartActivity(Intent intent) {
+        if (!Intent.ACTION_VIEW.equals(intent.getAction())
+            && !Intent.ACTION_CHOOSER.equals(intent.getAction())) return null;
+        opened.set(intent);
+        return new ActivityResult(Activity.RESULT_CANCELED, null);
+      }
+    };
+    addMonitor(monitor);
+    try {
+      View newChat = (View) field(activity, "newChat");
+      runOnMainSync(newChat::performClick);
+      View decor = ui(() -> WindowInspector.getGlobalWindowViews().stream()
+          .filter(window -> window.findViewById(R.id.chat_phone) != null).findFirst().orElse(null));
+      check(decor != null, "the gallery button opens a composer with phone and message fields");
+      EditText phone = decor.findViewById(R.id.chat_phone);
+      EditText message = decor.findViewById(R.id.chat_message);
+      String action = activity.getString(R.string.chat_open);
+      pressLabel(decor, action);
+      check(ui(() -> phone.getError() != null) && opened.get() == null,
+          "invalid input stays in the composer");
+      String draft = "Olá & tudo bem?\nAté já!";
+      runOnMainSync(() -> {
+        phone.setText("+1 (202) 555-0162");
+        message.setText(draft);
+      });
+      pressLabel(decor, action);
+      Intent intent = opened.get();
+      String targets = options.getString("chatTargets", "");
+      if ("both".equals(targets)) {
+        check(intent != null && Intent.ACTION_CHOOSER.equals(intent.getAction()),
+            "two WhatsApp installations open the Android app chooser");
+      } else if ("business".equals(targets)) {
+        check(intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
+            && "com.whatsapp.w4b".equals(intent.getPackage()),
+            "WhatsApp Business opens directly when it is the only handler");
+      } else if ("none".equals(targets)) {
+        check(intent == null, "no unrelated app opens when neither messenger can handle the draft");
+      }
+      if (intent != null && Intent.ACTION_CHOOSER.equals(intent.getAction())) {
+        checkChatTarget(intent.getParcelableExtra(Intent.EXTRA_INTENT), "com.whatsapp", draft);
+        android.os.Parcelable[] alternate = intent.getParcelableArrayExtra(Intent.EXTRA_ALTERNATE_INTENTS);
+        check(alternate != null && alternate.length == 1 && alternate[0] instanceof Intent,
+            "the chooser offers a second messenger");
+        checkChatTarget((Intent) alternate[0], "com.whatsapp.w4b", draft);
+      } else if (intent != null) {
+        String target = intent.getPackage();
+        check("com.whatsapp".equals(target) || "com.whatsapp.w4b".equals(target),
+            "the conversation only opens in a WhatsApp package");
+        checkChatTarget(intent, target, draft);
+      }
+    } finally {
+      removeMonitor(monitor);
+    }
+  }
+
+  private void checkChatTarget(Intent target, String packageName, String draft) {
+    Uri link = target == null ? null : target.getData();
+    String number = link == null ? null : link.getQueryParameter("phone");
+    if (link != null && "wa.me".equals(link.getHost())) number = link.getLastPathSegment();
+    check(link != null && packageName.equals(target.getPackage())
+            && "12025550162".equals(number) && draft.equals(link.getQueryParameter("text")),
+        "the chosen messenger receives the number and unchanged draft: " + packageName);
+  }
+
   @androidx.annotation.RequiresApi(30)
   private void verifyViewerTrash(MediaItem copy) throws Exception {
     String savedSession = app.repository.writeSession(Collections.singletonList(copy));
@@ -764,7 +864,7 @@ public final class SmokeInstrumentation extends Instrumentation {
     }
   }
 
-  private void pressLabel(View root, String label) throws Exception {
+  void pressLabel(View root, String label) throws Exception {
     check(
         ui(() -> {
           ArrayList<View> matches = new ArrayList<>();
@@ -792,17 +892,8 @@ public final class SmokeInstrumentation extends Instrumentation {
     runOnMainSync(volume::performClick);
     check(ui(() -> player.getVolume() == 1), "volume button restores video sound");
     LinearLayout timeline = (LinearLayout) field(viewer, "timeline");
-    ui(() -> {
-      player.pause();
-      player.seekTo(1000);
-      return null;
-    });
-    pressLabel(timeline, viewer.getString(R.string.seek_forward, 10));
-    waitFor(() -> ui(() -> Math.abs(player.getCurrentPosition() - 11000) < 500),
-        "forward control advances 10 seconds");
-    pressLabel(timeline, viewer.getString(R.string.seek_backward, 10));
-    waitFor(() -> ui(() -> Math.abs(player.getCurrentPosition() - 1000) < 500),
-        "rewind control goes back 10 seconds");
+    check(ui(() -> ((LinearLayout) timeline.getChildAt(2)).getChildCount() == 3),
+        "the transport row has only speed, playback, and sound controls");
   }
 
   private void verifyEdgeResistance(GestureStage stage, int sign, int expectedIndex) throws Exception {
@@ -820,6 +911,61 @@ public final class SmokeInstrumentation extends Instrumentation {
     waitFor(() -> ui(() -> stage.media.getTranslationX() == 0
         && (int) field(viewer, "index") == expectedIndex),
         "edge " + expectedIndex + " returns to the same media");
+  }
+
+  private void verifyViewerControls(GestureStage stage) throws Exception {
+    View details = (View) field(viewer, "top"), actions = (View) field(viewer, "bottom");
+    float[] position = ui(() -> {
+      if ((boolean) field(viewer, "controls")) stage.performClick();
+      stage.performClick();
+      int[] origin = new int[2];
+      stage.getLocationInWindow(origin);
+      return new float[] {origin[0] + stage.getWidth() * .82f,
+          origin[0] + stage.getWidth() * .15f, origin[1] + stage.getHeight() * .5f};
+    });
+    long down = SystemClock.uptimeMillis();
+    viewerTouch(down, MotionEvent.ACTION_DOWN, position[0], position[2]);
+    viewerTouch(down, MotionEvent.ACTION_MOVE, position[1], position[2]);
+    check(ui(() -> Math.abs(stage.media.getTranslationX()) > 10),
+        "the activity dispatches the swipe to the viewer");
+    pause(4250);
+    check(ui(() -> details.isShown() && actions.isShown()),
+        "open controls stay visible while a swipe is held beyond the timeout");
+    viewerTouch(down, MotionEvent.ACTION_UP, position[1], position[2]);
+    waitFor(() -> ui(() -> (int) field(viewer, "index") == 1),
+        "the open-controls swipe advances from the photo to the video");
+    check(ui(() -> details.isShown() && actions.isShown()),
+        "open controls stay visible after the swipe changes media");
+    waitFor(() -> ui(() -> details.getVisibility() == View.GONE && actions.getVisibility() == View.GONE),
+        "the video controls hide after inactivity");
+
+    swipe(stage, stage.getWidth() * .18f, stage.getHeight() * .5f,
+        stage.getWidth() * .85f, stage.getHeight() * .5f);
+    waitFor(() -> ui(() -> (int) field(viewer, "index") == 0),
+        "the hidden-controls swipe returns to the photo");
+    check(ui(() -> details.getVisibility() == View.GONE && actions.getVisibility() == View.GONE),
+        "hidden controls stay hidden after the swipe changes media");
+    long tap = SystemClock.uptimeMillis();
+    float center = (position[0] + position[1]) / 2;
+    viewerTouch(tap, MotionEvent.ACTION_DOWN, center, position[2]);
+    viewerTouch(tap, MotionEvent.ACTION_UP, center, position[2]);
+    waitFor(() -> ui(() -> details.isShown() && actions.isShown()),
+        "tapping the photo shows both control bars");
+    waitFor(() -> ui(() -> details.getVisibility() == View.GONE && actions.getVisibility() == View.GONE),
+        "the photo controls also hide after inactivity");
+  }
+
+  private void viewerTouch(long down, int action, float x, float y) throws Exception {
+    ui(() -> {
+      MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+      event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+      try {
+        viewer.dispatchTouchEvent(event);
+      } finally {
+        event.recycle();
+      }
+      return null;
+    });
   }
 
   private void verifyPageTracking(GestureStage stage) throws Exception {
@@ -883,12 +1029,27 @@ public final class SmokeInstrumentation extends Instrumentation {
       int expectedImages = Integer.parseInt(options.getString("images", "6"));
       int expectedVideos = Integer.parseInt(options.getString("videos", "2"));
       check(app.repository.connected(source), "real Android folder grant is persisted");
+      Uri tree = app.repository.tree(source);
+      String root = options.getString("root");
+      if (root != null) {
+        check(DocumentsContract.getTreeDocumentId(tree).equals("primary:" + root),
+            "the actual Android tree is " + root);
+      }
       List<MediaItem> statuses = app.repository.statuses(source);
-      try {
-        app.repository.connect(1 - source, app.repository.tree(source));
-        check(false, "scope rejects WhatsApp folders belonging to the other variant");
-      } catch (java.io.IOException expected) {
-        check(true, "scope rejects WhatsApp folders belonging to the other variant");
+      if (WhatsAppFolders.isSharedRoot(tree)) {
+        check(app.repository.connected(1 - source),
+            "the shared tree is accepted for the other WhatsApp variant");
+        String packageName = source == 0 ? "com.whatsapp" : "com.whatsapp.w4b";
+        check(statuses.stream().allMatch(item -> DocumentsContract.getDocumentId(item.uri)
+                .contains("Android/media/" + packageName + "/")),
+            "the shared tree only returns statuses from " + packageName);
+      } else {
+        try {
+          app.repository.connect(1 - source, tree);
+          check(false, "scope rejects WhatsApp folders belonging to the other variant");
+        } catch (java.io.IOException expected) {
+          check(true, "scope rejects WhatsApp folders belonging to the other variant");
+        }
       }
       long images = statuses.stream().filter(i -> !i.video).count();
       long videos = statuses.stream().filter(i -> i.video).count();

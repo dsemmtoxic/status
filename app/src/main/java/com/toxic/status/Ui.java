@@ -21,6 +21,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -47,7 +48,7 @@ final class Ui {
           Color.WHITE,
           0xffedf0ef,
           0xff202725,
-          0xff747d79,
+          0xff62706a,
           CLASSIC_GREEN,
           0xffffffff,
           0xffdbefe5,
@@ -135,8 +136,17 @@ final class Ui {
   static ImageView icon(Context c, String icon, int tint) {
     ImageView image = new ImageView(c);
     image.setImageDrawable(new Icons(icon, tint));
+    image.setScaleType(ImageView.ScaleType.FIT_CENTER);
     image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     return image;
+  }
+
+  static FrameLayout iconTile(Context c, String name, int tint, int background, int radius, int size) {
+    FrameLayout tile = new FrameLayout(c);
+    tile.setBackground(bg(background, radius, c));
+    int edge = dp(c, size);
+    tile.addView(icon(c, name, tint), new FrameLayout.LayoutParams(edge, edge, Gravity.CENTER));
+    return tile;
   }
 
   static ImageView iconButton(Context c, String icon, String description, int tint, int surface) {
@@ -151,7 +161,7 @@ final class Ui {
           }
         });
     button.setImageDrawable(new Icons(icon, tint));
-    int inset = dp(c, 12);
+    int inset = dp(c, 10);
     button.setPadding(inset, inset, inset, inset);
     button.setScaleType(ImageView.ScaleType.FIT_CENTER);
     button.setContentDescription(description);
@@ -171,6 +181,48 @@ final class Ui {
     return t;
   }
 
+  static TextView heading(Context context, int label, int size) {
+    TextView title = text(context, context.getString(label), size, colors(context).text(), true);
+    androidx.core.view.ViewCompat.setAccessibilityHeading(title, true);
+    return title;
+  }
+
+  static void menuRow(
+      LinearLayout menu, String icon, CharSequence label, String detail,
+      boolean choice, boolean selected, Runnable action) {
+    Context context = menu.getContext();
+    Palette colors = colors(context);
+    LinearLayout row = row(context);
+    row.setPaddingRelative(dp(context, 10), dp(context, 8), dp(context, 12), dp(context, 8));
+    row.setMinimumHeight(dp(context, 54));
+    ripple(row, selected ? colors.tonal() : colors.surface(), 14);
+    row.setFocusable(true);
+    row.setSelected(selected);
+    row.setOnClickListener(view -> action.run());
+    if (icon != null) {
+      ImageView badge = icon(context, icon, colors.accent());
+      badge.setBackground(bg(selected ? colors.surface() : colors.tonal(), 12, context));
+      int padding = dp(context, 7);
+      badge.setPadding(padding, padding, padding, padding);
+      row.addView(badge, lp(context, 39, 39));
+    }
+    LinearLayout labels = column(context);
+    labels.setPaddingRelative(dp(context, icon == null ? 4 : 12), 0, dp(context, 8), 0);
+    labels.addView(text(context, label.toString(), 15, colors.text(), true));
+    if (detail != null) {
+      TextView subtitle = text(context, detail, 12, colors.muted(), false);
+      subtitle.setPadding(0, dp(context, 4), 0, 0);
+      labels.addView(subtitle);
+    }
+    row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+    if (!choice || selected) {
+      row.addView(icon(context, selected ? "check" : "next", colors.accent()), lp(context, 22, 22));
+    }
+    LinearLayout.LayoutParams params = lp(context, -1, -2);
+    params.topMargin = dp(context, 4);
+    menu.addView(row, params);
+  }
+
   static Dialog sheet(Activity activity, LinearLayout content) {
     Dialog dialog = new Dialog(activity);
     ScrollView scroll = new ScrollView(activity);
@@ -185,8 +237,9 @@ final class Ui {
       w.setBackgroundDrawable(surface);
       w.setDimAmount(.54f);
       w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-      w.setGravity(Gravity.BOTTOM);
-      w.setLayout(-1, -2);
+      w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+      int width = Math.min(activity.getResources().getDisplayMetrics().widthPixels, dp(activity, 540));
+      w.setLayout(width, -2);
       w.setWindowAnimations(R.style.StatusSheetAnimation);
     }
     content.setPadding(dp(activity, 24), dp(activity, 24), dp(activity, 24), dp(activity, 24));

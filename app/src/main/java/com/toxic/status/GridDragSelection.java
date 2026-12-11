@@ -2,44 +2,54 @@ package com.toxic.status;
 
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import androidx.recyclerview.widget.RecyclerView;
 
 /** Continues a card's long press across the grid until the same finger is lifted. */
 final class GridDragSelection extends RecyclerView.SimpleOnItemTouchListener {
   interface Selection {
-    void set(int position, boolean selected);
+    void set(int firstPosition, int lastPosition, boolean inRange);
   }
 
   private final RecyclerView grid;
-  private final Selection selection;
-  private final int sampleDistance, scrollZone, maxScroll;
+  private final int touchSlop, scrollZone, maxScroll;
+  private Selection selection;
   private int pointer = MotionEvent.INVALID_POINTER_ID;
-  private float x, y;
-  private boolean dragging, selecting;
+  private int anchorPosition, currentPosition;
+  private float x, y, startX, startY;
+  private boolean sweeping;
   private final Runnable scroll = this::scrollAtEdge;
 
-  GridDragSelection(RecyclerView grid, Selection selection) {
+  GridDragSelection(RecyclerView grid) {
     this.grid = grid;
-    this.selection = selection;
-    sampleDistance = Ui.dp(grid.getContext(), 24);
+    touchSlop = ViewConfiguration.get(grid.getContext()).getScaledTouchSlop();
     scrollZone = Ui.dp(grid.getContext(), 56);
     maxScroll = Ui.dp(grid.getContext(), 15);
   }
 
-  void begin(View card, boolean selected) {
+  void begin(View card, Selection selection) {
     if (pointer == MotionEvent.INVALID_POINTER_ID || grid.findChildViewUnder(x, y) != card) return;
+    int position = grid.getChildAdapterPosition(card);
+    if (position == RecyclerView.NO_POSITION) return;
+    anchorPosition = currentPosition = position;
+    startX = x;
+    startY = y;
     grid.stopScroll();
-    dragging = true;
-    selecting = selected;
+    this.selection = selection;
     if (grid.getParent() != null) grid.getParent().requestDisallowInterceptTouchEvent(true);
   }
 
+  boolean inProgress() {
+    return selection != null;
+  }
+
   void stop() {
-    if (dragging && grid.getParent() != null) {
+    if (inProgress() && grid.getParent() != null) {
       grid.getParent().requestDisallowInterceptTouchEvent(false);
     }
     grid.removeCallbacks(scroll);
-    dragging = false;
+    selection = null;
+    sweeping = false;
     pointer = MotionEvent.INVALID_POINTER_ID;
   }
 
@@ -53,10 +63,7 @@ final class GridDragSelection extends RecyclerView.SimpleOnItemTouchListener {
         y = event.getY();
         break;
       case MotionEvent.ACTION_MOVE:
-        if (dragging) {
-          move(event);
-          return true;
-        }
+        if (inProgress()) return move(event);
         int active = event.findPointerIndex(pointer);
         if (active >= 0) {
           x = event.getX(active);
@@ -78,13 +85,13 @@ final class GridDragSelection extends RecyclerView.SimpleOnItemTouchListener {
   public void onTouchEvent(RecyclerView view, MotionEvent event) {
     switch (event.getActionMasked()) {
       case MotionEvent.ACTION_MOVE:
-        if (dragging) move(event);
+        if (inProgress()) move(event);
         break;
       case MotionEvent.ACTION_POINTER_UP:
         if (event.getPointerId(event.getActionIndex()) == pointer) stop();
         break;
       case MotionEvent.ACTION_UP:
-        if (dragging) move(event);
+        if (inProgress()) move(event);
         stop();
         break;
       case MotionEvent.ACTION_CANCEL:
@@ -93,28 +100,53 @@ final class GridDragSelection extends RecyclerView.SimpleOnItemTouchListener {
     }
   }
 
-  private void move(MotionEvent event) {
+  private boolean move(MotionEvent event) {
     int active = event.findPointerIndex(pointer);
-    if (active < 0) return;
-    float nextX = event.getX(active), nextY = event.getY(active);
-    float dx = nextX - x, dy = nextY - y;
-    int steps = Math.max(1, (int) Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / sampleDistance));
-    for (int step = 1; step <= steps; step++) {
-      float fraction = step / (float) steps;
-      mark(x + dx * fraction, y + dy * fraction);
+    if (active < 0) return sweeping;
+    x = event.getX(active);
+    y = event.getY(active);
+    if (!sweeping) {
+      if (Math.max(Math.abs(x - startX), Math.abs(y - startY)) < touchSlop) return false;
+      sweeping = true;
     }
-    x = nextX;
-    y = nextY;
+    markCardAtPointer();
     grid.removeCallbacks(scroll);
     if (scrollDelta() != 0) grid.postOnAnimation(scroll);
+    return true;
   }
 
-  private void mark(float atX, float atY) {
-    if (atX < 0 || atX >= grid.getWidth() || grid.getHeight() == 0) return;
-    View card = grid.findChildViewUnder(atX, Math.max(0, Math.min(atY, grid.getHeight() - 1)));
-    if (card == null) return;
-    int position = grid.getChildAdapterPosition(card);
-    if (position != RecyclerView.NO_POSITION) selection.set(position, selecting);
+  private void markCardAtPointer() {
+    RecyclerView.LayoutManager layout = grid.getLayoutManager();
+    if (layout == null) return;
+    float nearestRow = Float.MAX_VALUE, nearestColumn = Float.MAX_VALUE;
+    int nearestPosition = RecyclerView.NO_POSITION;
+    for (int i = 0; i < grid.getChildCount(); i++) {
+      View card = grid.getChildAt(i);
+      int position = grid.getChildAdapterPosition(card);
+      if (position == RecyclerView.NO_POSITION) continue;
+      float rowDistance = Math.max(0, Math.max(
+          layout.getDecoratedTop(card) - y, y - layout.getDecoratedBottom(card)));
+      float columnDistance = Math.max(0, Math.max(
+          layout.getDecoratedLeft(card) - x, x - layout.getDecoratedRight(card)));
+      if (rowDistance < nearestRow || (rowDistance == nearestRow && columnDistance < nearestColumn)) {
+        nearestRow = rowDistance;
+        nearestColumn = columnDistance;
+        nearestPosition = position;
+      }
+    }
+    if (nearestPosition == RecyclerView.NO_POSITION || nearestPosition == currentPosition) return;
+    int first = Math.min(anchorPosition, nearestPosition), last = Math.max(anchorPosition, nearestPosition);
+    int previousFirst = Math.min(anchorPosition, currentPosition);
+    int previousLast = Math.max(anchorPosition, currentPosition);
+    applyRange(previousFirst, first - 1, false);
+    applyRange(last + 1, previousLast, false);
+    applyRange(first, previousFirst - 1, true);
+    applyRange(previousLast + 1, last, true);
+    currentPosition = nearestPosition;
+  }
+
+  private void applyRange(int first, int last, boolean inRange) {
+    if (first <= last) selection.set(first, last, inRange);
   }
 
   private int scrollDelta() {
@@ -135,11 +167,11 @@ final class GridDragSelection extends RecyclerView.SimpleOnItemTouchListener {
   }
 
   private void scrollAtEdge() {
-    if (!dragging) return;
+    if (!inProgress()) return;
     int delta = scrollDelta();
     if (delta == 0) return;
     grid.scrollBy(0, delta);
-    mark(x, y);
+    markCardAtPointer();
     grid.postOnAnimation(scroll);
   }
 }

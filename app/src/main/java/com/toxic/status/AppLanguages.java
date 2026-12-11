@@ -1,13 +1,14 @@
 package com.toxic.status;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.app.LocaleManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.os.Build;
 import android.os.LocaleList;
+import android.widget.LinearLayout;
 
 /** Follows the device until a language is explicitly chosen. */
 final class AppLanguages {
@@ -71,21 +72,19 @@ final class AppLanguages {
   }
 
   static void show(Activity activity) {
-    String[] labels = NAMES.clone();
-    labels[0] = activity.getString(R.string.system_language);
     String code = selected(activity);
-    int checked = 0;
-    for (int i = 0; i < CODES.length; i++) if (CODES[i].equals(code)) checked = i;
-    new AlertDialog.Builder(activity)
-        .setTitle(R.string.language)
-        .setSingleChoiceItems(
-            labels,
-            checked,
-            (dialog, which) -> {
-              dialog.dismiss();
-              if (!CODES[which].equals(code)) select(activity, CODES[which]);
-            })
-        .setNegativeButton(R.string.cancel, null)
-        .show();
+    LinearLayout panel = Ui.column(activity);
+    panel.addView(Ui.heading(activity, R.string.language, 22));
+    Ui.gap(panel, 10);
+    Dialog dialog = Ui.sheet(activity, panel);
+    for (int i = 0; i < CODES.length; i++) {
+      String option = CODES[i];
+      String label = i == 0 ? activity.getString(R.string.system_language) : NAMES[i];
+      Ui.menuRow(panel, i == 0 ? "globe" : null, label, null, true, option.equals(code), () -> {
+        dialog.dismiss();
+        if (!option.equals(code)) select(activity, option);
+      });
+    }
+    dialog.show();
   }
 }

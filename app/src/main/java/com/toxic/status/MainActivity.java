@@ -2,10 +2,12 @@ package com.toxic.status;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
+import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentSender;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
 import android.graphics.Color;
@@ -16,13 +18,13 @@ import android.os.Bundle;
 import android.os.Parcelable;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -39,8 +41,15 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 
 public final class MainActivity extends Activity {
+  private static final int SAVED_TAB = 2;
+  private static final int PICK_FOLDER = 101;
+  private static final int BATCH_STORAGE = 102;
+  private static final int BATCH_TRASH = 103;
+  private static final int MAX_TRASH_REQUEST = 2000;
   private SaverApp app;
   private int source, tab, generation, pickerSource;
   private boolean loading,
@@ -59,20 +68,29 @@ public final class MainActivity extends Activity {
   private final TextView[] tabs = new TextView[3];
   private final LinearLayout[] tabButtons = new LinearLayout[3];
   private final ImageView[] tabIcons = new ImageView[3];
-  private static final String[] TAB_ICONS = {"image", "video", "saved"};
+  private static final String[] TAB_ICONS = {"photos", "video", "saved"};
+  private static final int[] SOURCES = {R.string.source_whatsapp, R.string.source_business};
   private final MediaPage[] pages = new MediaPage[3];
   private LinearLayout root, normalHeader, selectionHeader;
-  private ImageView selectAction, closeSelection;
+  private ImageView newChat, closeSelection;
+  private GridAppearance gridAppearance;
   private Ui.Palette colors;
-  private TextView sourceTitle, sourceState, selectionCount, batchSave;
+  private TextView sourceTitle, sourceState, selectionCount, batchAction;
   private View tabIndicator;
   private float tabIndicatorPosition;
   private ContentObserver mediaChanges;
   private final Runnable refreshAfterMediaChange = this::refreshSavedItems;
   private ViewPager2 pager;
   private ProgressBar progress;
-  private static final int PICK_FOLDER = 101;
-  private static final int BATCH_STORAGE = 102;
+  private StatusTutorial tutorial;
+  private int restoredTutorialStep = -1, restoredTutorialSource = -1;
+  private boolean foreground, tutorialChecked;
+  private Dialog batchRemovalDialog;
+  private RemovalWork removalWork;
+  private int removalTotal, removedCount, trashRequestSize;
+  private final ArrayList<Uri> trashQueue = new ArrayList<>();
+
+  private record RemovalWork(int total, CompletableFuture<StatusRepository.RemovalResult> result) {}
 
   @Override
   protected void attachBaseContext(Context base) {
@@ -85,6 +103,7 @@ public final class MainActivity extends Activity {
     else setTheme(R.style.AppThemeLight);
     super.onCreate(state);
     colors = Ui.colors(this);
+    gridAppearance = GridAppearance.read(this);
     app = (SaverApp) getApplication();
     mediaChanges =
         new ContentObserver(app.main) {
@@ -99,12 +118,22 @@ public final class MainActivity extends Activity {
     if (state != null) {
       tab = state.getInt("tab");
       pickerSource = state.getInt("pickerSource", source);
-      selecting = state.getBoolean("selecting") && tab != 2;
+      restoredTutorialStep = state.getInt("tutorial_step", -1);
+      restoredTutorialSource = state.getInt("tutorial_source", -1);
+      selecting = state.getBoolean("selecting");
       ArrayList<String> selection = state.getStringArrayList("selection");
       if (selecting && selection != null) selectedKeys.addAll(selection);
       for (int i = 0; i < 3; i++) positions[i] = state.getParcelable("scroll" + i);
+      removalTotal = state.getInt("removal_total");
+      removedCount = state.getInt("removed_count");
+      trashRequestSize = state.getInt("trash_request_size");
+      ArrayList<Uri> pending = state.getParcelableArrayList("trash_queue");
+      if (pending != null) trashQueue.addAll(pending);
     }
+    if (getLastNonConfigurationInstance() instanceof RemovalWork work) removalWork = work;
     build();
+    if (removalWork != null) observeRemoval();
+    else if (removalTotal > 0 && trashRequestSize == 0) finishBatchRemoval(false);
   }
 
   @Override
@@ -125,11 +154,21 @@ public final class MainActivity extends Activity {
   @Override
   protected void onResume() {
     super.onResume();
-    if (root != null) requestRefresh();
+    foreground = true;
+    if (root != null) {
+      GridAppearance current = GridAppearance.read(this);
+      if (!current.equals(gridAppearance)) {
+        gridAppearance = current;
+        for (MediaPage page : pages) page.applyGridAppearance();
+      }
+      requestRefresh();
+      maybeShowTutorial();
+    }
   }
 
   @Override
   protected void onPause() {
+    foreground = false;
     for (MediaPage page : pages) if (page != null) page.dragSelection.stop();
     super.onPause();
   }
@@ -139,12 +178,25 @@ public final class MainActivity extends Activity {
     super.onSaveInstanceState(state);
     state.putInt("tab", tab);
     state.putInt("pickerSource", pickerSource);
+    if (tutorial != null || restoredTutorialStep >= 0) {
+      state.putInt("tutorial_step", tutorial == null ? restoredTutorialStep : tutorial.step());
+      state.putInt("tutorial_source", tutorial == null ? restoredTutorialSource : tutorial.folderChoice());
+    }
     state.putBoolean("selecting", selecting);
     if (selecting) state.putStringArrayList("selection", new ArrayList<>(selectedKeys));
     for (int i = 0; i < 3; i++) {
       positions[i] = pages[i].grid.getLayoutManager().onSaveInstanceState();
       state.putParcelable("scroll" + i, positions[i]);
     }
+    state.putInt("removal_total", removalTotal);
+    state.putInt("removed_count", removedCount);
+    state.putInt("trash_request_size", trashRequestSize);
+    if (!trashQueue.isEmpty()) state.putParcelableArrayList("trash_queue", new ArrayList<>(trashQueue));
+  }
+
+  @Override
+  public Object onRetainNonConfigurationInstance() {
+    return removalWork;
   }
 
   private int d(float value) {
@@ -152,7 +204,7 @@ public final class MainActivity extends Activity {
   }
 
   private String sourceName() {
-    return getString(source == 0 ? R.string.source_whatsapp : R.string.source_business);
+    return getString(SOURCES[source]);
   }
 
   private void build() {
@@ -165,15 +217,14 @@ public final class MainActivity extends Activity {
     LinearLayout header = normalHeader = Ui.row(this);
     header.setBackgroundColor(Ui.CLASSIC_GREEN);
     header.setPaddingRelative(d(20), d(4), d(8), d(4));
-    TextView title = Ui.text(this, getString(R.string.app_name), 21, Color.WHITE, true);
-    title.setSingleLine(true);
+    TextView title = Ui.text(this, getString(R.string.app_name), 19, Color.WHITE, true);
+    title.setMaxLines(1);
+    title.setGravity(Gravity.CENTER_VERTICAL);
     title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-    selectAction = Ui.iconButton(
-        this, "select", getString(R.string.select_media), Color.WHITE, Color.TRANSPARENT);
-    selectAction.setVisibility(View.GONE);
-    selectAction.setOnClickListener(v -> enterSelection());
-    header.addView(selectAction, Ui.lp(this, 48, 48));
+    if (Build.VERSION.SDK_INT >= 26) {
+      title.setAutoSizeTextTypeUniformWithConfiguration(15, 21, 1, TypedValue.COMPLEX_UNIT_SP);
+    }
+    header.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
     ImageView theme =
         Ui.iconButton(
             this,
@@ -205,22 +256,19 @@ public final class MainActivity extends Activity {
     ImageView menu =
         Ui.iconButton(
             this, "more", getString(R.string.more_options), Color.WHITE, Color.TRANSPARENT);
-    menu.setOnClickListener(this::showMenu);
+    menu.setOnClickListener(view -> showMenu());
     header.addView(menu, Ui.lp(this, 48, 48));
     root.addView(header, Ui.lp(this, -1, 60));
     buildSelectionHeader();
 
     LinearLayout sourceCard = Ui.row(this);
-    sourceCard.setPaddingRelative(d(10), d(9), d(14), d(9));
+    sourceCard.setPaddingRelative(d(16), d(10), d(14), d(10));
+    sourceCard.setMinimumHeight(d(56));
     Ui.ripple(sourceCard, Ui.outline(colors.surface(), colors.border(), 20, this));
     sourceCard.setFocusable(true);
     sourceCard.setOnClickListener(v -> chooseSource());
-    ImageView chat = Ui.icon(this, "chat", colors.accent());
-    chat.setBackground(Ui.bg(colors.tonal(), 12, this));
-    chat.setPadding(d(10), d(10), d(10), d(10));
-    sourceCard.addView(chat, Ui.lp(this, 42, 42));
     LinearLayout sourceLabels = Ui.column(this);
-    sourceLabels.setPaddingRelative(d(12), 0, d(8), 0);
+    sourceLabels.setPaddingRelative(0, 0, d(8), 0);
     sourceTitle = Ui.text(this, "", 15, colors.text(), true);
     sourceState = Ui.text(this, "", 12, colors.muted(), false);
     sourceTitle.setSingleLine(true);
@@ -229,7 +277,10 @@ public final class MainActivity extends Activity {
     Ui.gap(sourceLabels, 4);
     sourceLabels.addView(sourceState);
     sourceCard.addView(sourceLabels, new LinearLayout.LayoutParams(0, -2, 1));
-    sourceCard.addView(Ui.icon(this, "chevron", colors.muted()), Ui.lp(this, 20, 20));
+    ImageView sourceArrow = Ui.icon(this, "chevron", colors.accent());
+    sourceArrow.setBackground(Ui.bg(colors.tonal(), 12, this));
+    sourceArrow.setPadding(d(5), d(5), d(5), d(5));
+    sourceCard.addView(sourceArrow, Ui.lp(this, 34, 34));
     LinearLayout.LayoutParams sourceLp = Ui.lp(this, -1, -2);
     sourceLp.setMargins(d(16), d(7), d(16), d(14));
     root.addView(sourceCard, sourceLp);
@@ -238,7 +289,7 @@ public final class MainActivity extends Activity {
     tabPills.setPadding(d(4), d(4), d(4), d(4));
     tabPills.setBackground(Ui.bg(colors.card(), 19, this));
     tabIndicator = new View(this);
-    tabIndicator.setBackground(Ui.bg(colors.surface(), 15, this));
+    tabIndicator.setBackground(Ui.bg(colors.tonal(), 15, this));
     tabPills.addView(tabIndicator, new FrameLayout.LayoutParams(0, -1));
     tabIndicator.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> alignTabIndicator());
     LinearLayout tabRow = Ui.row(this);
@@ -246,16 +297,24 @@ public final class MainActivity extends Activity {
     tabIndicatorPosition = tab;
     tabRow.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> alignTabIndicator());
     int[] labels = {R.string.tab_images, R.string.tab_videos, R.string.tab_saved};
+    int screenWidth = d(getResources().getConfiguration().screenWidthDp);
+    int labelRoom = (screenWidth - d(40)) / 3 - d(34);
+    boolean iconsAboveLabels = false;
+    for (int i = 0; i < labels.length; i++) {
+      tabs[i] = Ui.text(this, getString(labels[i]), 13, inactiveTabColor(), true);
+      iconsAboveLabels |= tabs[i].getPaint().measureText(tabs[i].getText().toString()) > labelRoom;
+    }
     for (int i = 0; i < 3; i++) {
       int next = i;
       LinearLayout slot = Ui.row(this);
+      if (iconsAboveLabels) slot.setOrientation(LinearLayout.VERTICAL);
       slot.setGravity(Gravity.CENTER);
-      slot.setPadding(d(4), 0, d(4), 0);
-      ImageView icon = Ui.icon(this, TAB_ICONS[i], colors.muted());
-      slot.addView(icon, Ui.lp(this, 18, 18));
-      TextView text = Ui.text(this, getString(labels[i]), 13, colors.muted(), true);
-      text.setMaxLines(2);
-      text.setPaddingRelative(d(6), 0, 0, 0);
+      slot.setPadding(d(3), 0, d(3), 0);
+      ImageView icon = Ui.icon(this, TAB_ICONS[i], inactiveTabColor());
+      slot.addView(icon, Ui.lp(this, 24, 24));
+      TextView text = tabs[i];
+      text.setMaxLines(1);
+      text.setPaddingRelative(iconsAboveLabels ? 0 : d(4), iconsAboveLabels ? d(3) : 0, 0, 0);
       text.setEllipsize(android.text.TextUtils.TruncateAt.END);
       text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
       slot.addView(text, Ui.lp(this, -2, -2));
@@ -263,15 +322,14 @@ public final class MainActivity extends Activity {
       slot.setFocusable(true);
       Ui.ripple(slot, Color.TRANSPARENT, 15);
       slot.setOnClickListener(v -> {
-        if (batchSaving && next == 2) return;
+        if (batchBusy()) return;
         pager.setCurrentItem(next, Ui.animationsEnabled());
       });
-      tabs[i] = text;
       tabButtons[i] = slot;
       tabIcons[i] = icon;
       tabRow.addView(slot, new LinearLayout.LayoutParams(0, -1, 1));
     }
-    LinearLayout.LayoutParams tabLp = Ui.lp(this, -1, 52);
+    LinearLayout.LayoutParams tabLp = Ui.lp(this, -1, iconsAboveLabels ? 59 : 52);
     tabLp.setMargins(d(16), 0, d(16), d(4));
     root.addView(tabPills, tabLp);
 
@@ -314,8 +372,9 @@ public final class MainActivity extends Activity {
         new ViewPager2.OnPageChangeCallback() {
           @Override
           public void onPageSelected(int position) {
+            boolean crossedSaved = (tab == SAVED_TAB) != (position == SAVED_TAB);
             tab = position;
-            if (position == 2) clearSelection();
+            if (crossedSaved) clearSelection();
             updateTabs();
             updateSelectionHeader();
           }
@@ -334,6 +393,18 @@ public final class MainActivity extends Activity {
     spin.topMargin = d(12);
     content.addView(progress, spin);
     progress.setVisibility(View.GONE);
+    newChat = Ui.iconButton(
+        this, "new_message", getString(R.string.new_chat), colors.onAccent(), colors.accent());
+    int fabInset = d(14);
+    newChat.setPadding(fabInset, fabInset, fabInset, fabInset);
+    newChat.setElevation(d(6));
+    Ui.ripple(newChat, colors.accent(), 29);
+    newChat.setOnClickListener(view -> DirectChat.show(this));
+    FrameLayout.LayoutParams fab =
+        new FrameLayout.LayoutParams(d(58), d(58), Gravity.BOTTOM | Gravity.END);
+    fab.setMarginEnd(d(16));
+    fab.bottomMargin = d(16);
+    content.addView(newChat, fab);
     showContent();
     updateSelectionMode();
   }
@@ -351,32 +422,50 @@ public final class MainActivity extends Activity {
     selectionCount.setSingleLine(true);
     selectionCount.setEllipsize(android.text.TextUtils.TruncateAt.END);
     selectionHeader.addView(selectionCount, new LinearLayout.LayoutParams(0, -2, 1));
-    batchSave = Ui.button(this, getString(R.string.viewer_save), true);
-    batchSave.setTextColor(0xff075146);
-    batchSave.setPaddingRelative(d(16), d(8), d(16), d(8));
-    batchSave.setMinHeight(d(44));
-    Ui.ripple(batchSave, Color.WHITE, 22);
-    batchSave.setOnClickListener(v -> saveSelection());
-    selectionHeader.addView(batchSave, Ui.lp(this, -2, -2));
+    batchAction = Ui.button(this, getString(R.string.viewer_save), true);
+    batchAction.setTextColor(0xff075146);
+    batchAction.setPaddingRelative(d(16), d(8), d(16), d(8));
+    batchAction.setMinHeight(d(44));
+    Ui.ripple(batchAction, Color.WHITE, 22);
+    batchAction.setOnClickListener(v -> {
+      if (tab == SAVED_TAB) confirmBatchRemoval();
+      else saveSelection();
+    });
+    selectionHeader.addView(batchAction, Ui.lp(this, -2, -2));
     selectionHeader.setVisibility(View.GONE);
     root.addView(selectionHeader, Ui.lp(this, -1, 60));
   }
 
   private void updateSelectionHeader() {
-    selectAction.setVisibility(
-        tab == 2 || pages[tab].items.isEmpty() ? View.GONE : View.VISIBLE);
     selectionCount.setText(getString(R.string.selected_count, selectedKeys.size()));
-    String action = getString(batchSaving ? R.string.saving : R.string.viewer_save);
-    if (!action.contentEquals(batchSave.getText())) batchSave.setText(action);
-    batchSave.setEnabled(!selectedKeys.isEmpty() && !batchSaving);
-    batchSave.setAlpha(batchSave.isEnabled() || batchSaving ? 1 : .5f);
-    closeSelection.setEnabled(!batchSaving);
-    closeSelection.setAlpha(batchSaving ? .5f : 1);
+    boolean busy = batchBusy();
+    boolean deleting = tab == SAVED_TAB;
+    int label = deleting ? (busy ? R.string.batch_removing : R.string.batch_remove_action)
+        : (busy ? R.string.saving : R.string.viewer_save);
+    String action = getString(label);
+    if (!action.contentEquals(batchAction.getText())) {
+      batchAction.setText(action);
+      int tint = deleting ? 0xff9a322b : 0xff075146;
+      batchAction.setTextColor(tint);
+      Icons icon = deleting ? new Icons("trash", tint) : null;
+      if (icon != null) icon.setBounds(0, 0, d(20), d(20));
+      batchAction.setCompoundDrawablesRelative(icon, null, null, null);
+      batchAction.setCompoundDrawablePadding(d(5));
+    }
+    batchAction.setEnabled(!selectedKeys.isEmpty() && !busy);
+    batchAction.setAlpha(batchAction.isEnabled() || busy ? 1 : .5f);
+    closeSelection.setEnabled(!busy);
+    closeSelection.setAlpha(busy ? .5f : 1);
+  }
+
+  private boolean batchBusy() {
+    return batchSaving || removalWork != null || removalTotal > 0;
   }
 
   private void updateSelectionMode() {
     normalHeader.setVisibility(selecting ? View.GONE : View.VISIBLE);
     selectionHeader.setVisibility(selecting ? View.VISIBLE : View.GONE);
+    newChat.setVisibility(selecting ? View.GONE : View.VISIBLE);
     pager.setUserInputEnabled(!selecting);
     for (MediaPage page : pages) {
       if (page.pullRefresh.isEnabled() == selecting) page.pullRefresh.setEnabled(!selecting);
@@ -410,17 +499,19 @@ public final class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     if (Build.VERSION.SDK_INT >= 33) unregisterSelectionBack();
+    if (tutorial != null) tutorial.dispose();
+    if (batchRemovalDialog != null) batchRemovalDialog.dismiss();
     super.onDestroy();
   }
 
   private void enterSelection() {
-    if (selecting || tab == 2) return;
+    if (selecting) return;
     selecting = true;
     updateSelectionMode();
   }
 
   private void clearSelection() {
-    if (!selecting || batchSaving) return;
+    if (!selecting || batchBusy()) return;
     selecting = false;
     Set<String> previous = new HashSet<>(selectedKeys);
     selectedKeys.clear();
@@ -431,20 +522,22 @@ public final class MainActivity extends Activity {
     updateSelectionMode();
   }
 
-  private void setSelection(MediaPage page, int position, boolean selected) {
-    if (!selecting || batchSaving || tab != page.index || page.index == 2
-        || position < 0 || position >= page.items.size()) return;
-    MediaItem item = page.items.get(position);
-    if (page.keys.contains(item.key)) return;
-    boolean changed = selected ? selectedKeys.add(item.key) : selectedKeys.remove(item.key);
-    if (changed) {
-      page.adapter.notifyItemChanged(position, MediaAdapter.CARD_SELECTION);
-      updateSelectionHeader();
+  private void setSelection(MediaPage page, int first, int last, Predicate<String> selected) {
+    if (!selecting || batchBusy() || tab != page.index) return;
+    boolean changed = false;
+    for (int position = Math.max(0, first); position <= Math.min(last, page.items.size() - 1); position++) {
+      MediaItem item = page.items.get(position);
+      if (!page.canSelect(item)) continue;
+      if (selected.test(item.key) ? selectedKeys.add(item.key) : selectedKeys.remove(item.key)) {
+        page.adapter.notifyItemChanged(position, MediaAdapter.CARD_SELECTION);
+        changed = true;
+      }
     }
+    if (changed) updateSelectionHeader();
   }
 
   private void saveSelection() {
-    if (!selecting || selectedKeys.isEmpty() || batchSaving) return;
+    if (!selecting || tab == SAVED_TAB || selectedKeys.isEmpty() || batchBusy()) return;
     if (Build.VERSION.SDK_INT <= 28
         && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             != PackageManager.PERMISSION_GRANTED) {
@@ -501,6 +594,125 @@ public final class MainActivity extends Activity {
         : getString(R.string.batch_saved, completed.size(), requested));
   }
 
+  private void confirmBatchRemoval() {
+    if (!selecting || tab != SAVED_TAB || batchBusy() || batchRemovalDialog != null) return;
+    List<MediaItem> requested = new ArrayList<>();
+    int trashable = 0;
+    for (MediaItem item : saved) {
+      if (!selectedKeys.contains(item.key)) continue;
+      requested.add(item);
+      if (StatusRepository.supportsTrash(item)) trashable++;
+    }
+    if (requested.isEmpty()) return;
+
+    boolean allTrashable = trashable == requested.size();
+    int title = allTrashable ? R.string.trash_title : R.string.batch_delete_title;
+    int description = allTrashable ? R.string.batch_trash_body
+        : trashable == 0 ? R.string.batch_delete_body : R.string.batch_mixed_body;
+    String summary = requested.size() == 1
+        ? getString(allTrashable ? R.string.trash_body : R.string.delete_body)
+        : getString(description, requested.size());
+
+    LinearLayout content = Ui.column(this);
+    content.addView(Ui.iconTile(this, "trash", 0xff9a322b, 0xfff9e5e2, 14, 25), Ui.lp(this, 48, 48));
+    Ui.gap(content, 12);
+    content.addView(Ui.heading(this, title, 22));
+    Ui.gap(content, 9);
+    TextView details = Ui.text(this, summary, 15, colors.muted(), false);
+    details.setLineSpacing(d(3), 1);
+    content.addView(details);
+    Ui.gap(content, 18);
+    Dialog dialog = Ui.sheet(this, content);
+    batchRemovalDialog = dialog;
+    dialog.setOnDismissListener(view -> batchRemovalDialog = null);
+    TextView remove = Ui.button(this,
+        getString(allTrashable ? R.string.move_to_trash : R.string.batch_remove_action), true);
+    Ui.ripple(remove, 0xffa43b33, 16);
+    remove.setTextColor(Color.WHITE);
+    remove.setOnClickListener(view -> {
+      dialog.dismiss();
+      removalWork = new RemovalWork(requested.size(), CompletableFuture.supplyAsync(
+          () -> app.repository.removeSavedBatch(requested), app.io));
+      updateSelectionHeader();
+      observeRemoval();
+    });
+    content.addView(remove, Ui.lp(this, -1, -2));
+    Ui.gap(content, 6);
+    TextView cancel = Ui.button(this, getString(R.string.cancel), false);
+    Ui.ripple(cancel, Color.TRANSPARENT, 16);
+    cancel.setOnClickListener(view -> dialog.dismiss());
+    content.addView(cancel, Ui.lp(this, -1, -2));
+    dialog.show();
+  }
+
+  private void observeRemoval() {
+    RemovalWork work = removalWork;
+    work.result().whenComplete((result, error) -> app.main.post(() -> {
+      if (isFinishing() || isDestroyed() || removalWork != work) return;
+      removalWork = null;
+      removalTotal = work.total();
+      if (result != null) {
+        removedCount = result.removed();
+        trashQueue.addAll(result.needsConsent());
+      }
+      if (!trashQueue.isEmpty() && Build.VERSION.SDK_INT >= 30) requestBatchTrash();
+      else finishBatchRemoval(false);
+    }));
+  }
+
+  @androidx.annotation.RequiresApi(30)
+  private void requestBatchTrash() {
+    trashRequestSize = Math.min(MAX_TRASH_REQUEST, trashQueue.size());
+    try {
+      PendingIntent request = MediaStore.createTrashRequest(
+          getContentResolver(), trashQueue.subList(0, trashRequestSize), true);
+      startIntentSenderForResult(request.getIntentSender(), BATCH_TRASH, null, 0, 0, 0);
+    } catch (IntentSender.SendIntentException | RuntimeException error) {
+      finishBatchRemoval(false);
+    }
+  }
+
+  private void onBatchTrashResult(int result) {
+    if (trashRequestSize <= 0 || trashRequestSize > trashQueue.size()) return;
+    if (result == RESULT_OK) {
+      removedCount += trashRequestSize;
+      trashQueue.subList(0, trashRequestSize).clear();
+      if (!trashQueue.isEmpty() && Build.VERSION.SDK_INT >= 30) {
+        requestBatchTrash();
+        return;
+      }
+    }
+    finishBatchRemoval(result != RESULT_OK);
+  }
+
+  private void finishBatchRemoval(boolean cancelled) {
+    trashRequestSize = 0;
+    trashQueue.clear();
+    int total = removalTotal, completed = removedCount;
+    app.io.execute(() -> {
+      List<MediaItem> downloads;
+      try {
+        downloads = app.repository.saved();
+      } catch (RuntimeException error) {
+        downloads = null;
+      }
+      List<MediaItem> available = downloads;
+      app.main.post(() -> {
+        if (isFinishing() || isDestroyed()) return;
+        removalTotal = removedCount = 0;
+        if (available != null) {
+          setSavedItems(available);
+          selectedKeys.retainAll(savedKeys);
+        }
+        if (selectedKeys.isEmpty() || completed == total) clearSelection();
+        showContent();
+        if (available == null) refreshSavedItems();
+        if (completed > 0) toast(getString(R.string.batch_removed, completed, total));
+        else if (!cancelled) toast(getString(R.string.batch_remove_error));
+      });
+    });
+  }
+
   @Override
   public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
     super.onRequestPermissionsResult(request, permissions, results);
@@ -521,7 +733,7 @@ public final class MainActivity extends Activity {
   }
 
   private void refreshSavedItems() {
-    if (isFinishing() || isDestroyed() || batchSaving) return;
+    if (isFinishing() || isDestroyed() || batchBusy()) return;
     app.io.execute(
         () -> {
           try {
@@ -605,6 +817,7 @@ public final class MainActivity extends Activity {
                       pages[i].grid.getLayoutManager().onRestoreInstanceState(positions[i]);
                   }
                 }
+                maybeShowTutorial();
               });
         });
   }
@@ -618,12 +831,17 @@ public final class MainActivity extends Activity {
     for (int i = 0; i < 3; i++) {
       boolean selected = i == tab;
       if (tabButtons[i].getBackground() != null && tabButtons[i].isSelected() == selected) continue;
-      int textColor = selected ? colors.accent() : colors.muted();
+      int textColor = selected
+          ? (AppAppearance.isDark(this) ? colors.accent() : 0xff07574a) : inactiveTabColor();
       tabs[i].setTextColor(textColor);
       tabs[i].setSelected(selected);
       tabButtons[i].setSelected(selected);
       tabIcons[i].setImageDrawable(new Icons(TAB_ICONS[i], textColor));
     }
+  }
+
+  private int inactiveTabColor() {
+    return AppAppearance.isDark(this) ? colors.muted() : 0xff53635e;
   }
 
   private void alignTabIndicator() {
@@ -645,10 +863,13 @@ public final class MainActivity extends Activity {
 
   private void showContent() {
     updateTabs();
-    if (selecting && hasLoaded && loadError == null && !batchSaving) {
-      Set<String> selectable = new HashSet<>();
-      for (MediaItem item : statuses) if (!savedKeys.contains(item.key)) selectable.add(item.key);
-      selectedKeys.retainAll(selectable);
+    if (selecting && hasLoaded && !batchBusy()) {
+      if (tab == SAVED_TAB) selectedKeys.retainAll(savedKeys);
+      else if (loadError == null) {
+        Set<String> selectable = new HashSet<>();
+        for (MediaItem item : statuses) if (!savedKeys.contains(item.key)) selectable.add(item.key);
+        selectedKeys.retainAll(selectable);
+      }
     }
     sourceTitle.setText(sourceName());
     int state =
@@ -658,7 +879,7 @@ public final class MainActivity extends Activity {
                 ? R.string.source_access_pending
                 : R.string.source_connected;
     sourceState.setText(state);
-    sourceState.setTextColor(state == R.string.source_connected ? colors.accent() : colors.muted());
+    sourceState.setTextColor(state == R.string.source_connected ? colors.accent() : inactiveTabColor());
     for (int i = 0; i < 3; i++) {
       List<MediaItem> items = new ArrayList<>();
       if (i == 2) items.addAll(saved);
@@ -723,80 +944,129 @@ public final class MainActivity extends Activity {
     }
   }
 
-  private void showMenu(View anchor) {
-    PopupMenu menu = new PopupMenu(this, anchor);
-    menu.getMenu().add(0, 1, 1, R.string.folder_access);
-    menu.getMenu().add(0, 2, 2, getString(R.string.source_label, sourceName()));
-    menu.getMenu().add(0, 3, 3, R.string.language);
-    menu.getMenu().add(0, 4, 4, R.string.help);
-    menu.getMenu().add(0, 5, 5, R.string.about);
-    menu.setOnMenuItemClickListener(
-        item -> {
-          switch (item.getItemId()) {
-            case 1:
-              pickFolder();
-              break;
-            case 2:
-              chooseSource();
-              break;
-            case 3:
-              AppLanguages.show(this);
-              break;
-            case 4:
-              help();
-              break;
-            case 5:
-              new AlertDialog.Builder(this)
-                  .setTitle(R.string.app_name)
-                  .setMessage(getString(R.string.about_body, BuildConfig.VERSION_NAME))
-                  .setPositiveButton(R.string.close, null)
-                  .show();
-              break;
-          }
-          return true;
+  private void showMenu() {
+    LinearLayout content = Ui.column(this);
+    content.addView(Ui.heading(this, R.string.more_options, 22));
+    Ui.gap(content, 10);
+    Dialog dialog = Ui.sheet(this, content);
+    addMenuAction(content, dialog, "sliders", R.string.customize, R.string.customize_detail,
+        () -> startActivity(new Intent(this, GridSettingsActivity.class)));
+    addMenuAction(content, dialog, "folder", R.string.folder_access, 0, this::pickFolder);
+    addMenuAction(content, dialog, "globe", R.string.language, 0, () -> AppLanguages.show(this));
+    addMenuAction(content, dialog, "help", R.string.help, 0, () -> showTutorial(0));
+    addMenuAction(content, dialog, "info", R.string.about, 0, this::showAbout);
+    dialog.show();
+  }
+
+  private void addMenuAction(LinearLayout content, Dialog dialog, String icon, int label, int detail,
+                             Runnable action) {
+    Ui.menuRow(content, icon, getString(label), detail == 0 ? null : getString(detail),
+        false, false, () -> {
+          dialog.dismiss();
+          action.run();
         });
-    menu.show();
+  }
+
+  private void showAbout() {
+    LinearLayout content = Ui.column(this);
+    content.addView(Ui.heading(this, R.string.app_name, 22));
+    Ui.gap(content, 13);
+    TextView detail = Ui.text(this, getString(R.string.about_body, BuildConfig.VERSION_NAME),
+        14, colors.text(), false);
+    detail.setLineSpacing(d(3), 1);
+    content.addView(detail);
+    Dialog dialog = Ui.sheet(this, content);
+    Ui.gap(content, 20);
+    TextView done = Ui.button(this, getString(R.string.close), true);
+    done.setOnClickListener(view -> dialog.dismiss());
+    content.addView(done, Ui.lp(this, -1, -2));
+    dialog.show();
   }
 
   private void chooseSource() {
-    if (batchSaving) return;
-    new AlertDialog.Builder(this)
-        .setTitle(R.string.source_title)
-        .setSingleChoiceItems(
-            new String[] {getString(R.string.source_whatsapp), getString(R.string.source_business)},
-            source,
-            (dialog, which) -> {
-              dialog.dismiss();
-              if (source == which) {
-                if (!sourceConnected || loadError != null) pickFolder();
-                return;
-              }
-              clearSelection();
-              source = which;
-              getPreferences(0).edit().putInt("source", source).apply();
-              statuses = new ArrayList<>();
-              sourceConnected = false;
-              hasLoaded = false;
-              loadError = null;
-              positions[0] = positions[1] = null;
-              pages[0].grid.scrollToPosition(0);
-              pages[1].grid.scrollToPosition(0);
-              showContent();
-              requestRefresh();
-            })
-        .setNegativeButton(R.string.cancel, null)
-        .show();
+    if (batchBusy()) return;
+    LinearLayout content = Ui.column(this);
+    content.addView(Ui.heading(this, R.string.source_title, 22));
+    Ui.gap(content, 10);
+    Dialog dialog = Ui.sheet(this, content);
+    for (int i = 0; i < SOURCES.length; i++) {
+      int choice = i;
+      boolean hasFolder = app.repository.connected(choice);
+      Ui.menuRow(content, null, getString(SOURCES[i]),
+          getString(hasFolder ? R.string.source_connected : R.string.source_access_pending),
+          true, choice == source, () -> {
+            dialog.dismiss();
+            if (source != choice) switchSource(choice);
+            else if (!sourceConnected || loadError != null) pickFolder();
+          });
+    }
+    Ui.gap(content, 12);
+    TextView cancel = Ui.button(this, getString(R.string.cancel), false);
+    Ui.ripple(cancel, Color.TRANSPARENT, 14);
+    cancel.setOnClickListener(view -> dialog.dismiss());
+    content.addView(cancel, Ui.lp(this, -1, -2));
+    dialog.show();
   }
 
-  private void help() {
-    new AlertDialog.Builder(this)
-        .setTitle(R.string.help_title)
-        .setMessage(R.string.help_body)
-        .setPositiveButton(R.string.done, null)
-        .show();
+  void switchSource(int choice) {
+    clearSelection();
+    source = choice;
+    getPreferences(0).edit().putInt("source", source).apply();
+    statuses = new ArrayList<>();
+    sourceConnected = false;
+    hasLoaded = false;
+    loadError = null;
+    positions[0] = positions[1] = null;
+    pages[0].grid.scrollToPosition(0);
+    pages[1].grid.scrollToPosition(0);
+    showContent();
+    requestRefresh();
   }
 
-  private void pickFolder() {
+  int statusSource() {
+    return source;
+  }
+
+  boolean hasUsableSourceFolder() {
+    return loadError == null && app.repository.connected(source);
+  }
+
+  private void maybeShowTutorial() {
+    if (!foreground || tutorial != null || selecting || checkingFolder
+        || isFinishing() || isDestroyed()) return;
+    if (restoredTutorialStep >= 0) {
+      int step = restoredTutorialStep;
+      restoredTutorialStep = -1;
+      showTutorial(step, restoredTutorialSource);
+      restoredTutorialSource = -1;
+    } else if (hasLoaded && !tutorialChecked) {
+      tutorialChecked = true;
+      if (!getPreferences(0).getBoolean("tutorial_seen", false)) {
+        if (sourceConnected) markTutorialSeen();
+        else showTutorial(0);
+      }
+    }
+  }
+
+  private void showTutorial(int step) {
+    showTutorial(step, -1);
+  }
+
+  private void showTutorial(int step, int folderChoice) {
+    if (tutorial != null) return;
+    tutorialChecked = true;
+    tutorial = new StatusTutorial(this, step, folderChoice, () -> {
+          tutorial = null;
+          markTutorialSeen();
+        });
+    tutorial.show();
+  }
+
+  private void markTutorialSeen() {
+    getPreferences(0).edit().putBoolean("tutorial_seen", true).apply();
+  }
+
+  void pickFolder() {
     if (checkingFolder) return;
     pickerSource = source;
     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
@@ -817,6 +1087,10 @@ public final class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
+    if (request == BATCH_TRASH) {
+      onBatchTrashResult(result);
+      return;
+    }
     if (request != PICK_FOLDER || result != RESULT_OK || data == null || data.getData() == null)
       return;
     Uri tree = data.getData();
@@ -862,13 +1136,19 @@ public final class MainActivity extends Activity {
                   showContent();
                   toast(message);
                 } else {
+                  if (selected == source) {
+                    if (tutorial != null) tutorial.folderConnected();
+                    else if (restoredTutorialStep == 1 && restoredTutorialSource == selected) {
+                      restoredTutorialStep = 2;
+                    }
+                  }
                   requestRefresh();
                 }
               });
         });
   }
 
-  private void openWhatsApp() {
+  void openWhatsApp() {
     Intent launch =
         getPackageManager()
             .getLaunchIntentForPackage(source == 0 ? "com.whatsapp" : "com.whatsapp.w4b");
@@ -932,8 +1212,8 @@ public final class MainActivity extends Activity {
       this.index = index;
       FrameLayout content = new FrameLayout(MainActivity.this);
       grid = new RecyclerView(MainActivity.this);
-      grid.setLayoutManager(new GridLayoutManager(MainActivity.this, 2));
-      grid.setPadding(d(3), d(3), d(3), d(3));
+      grid.setLayoutManager(new GridLayoutManager(MainActivity.this, gridAppearance.columns()));
+      grid.setPadding(d(3), d(3), d(3), d(83));
       grid.setClipToPadding(false);
       grid.setItemAnimator(null);
       grid.addItemDecoration(
@@ -949,15 +1229,14 @@ public final class MainActivity extends Activity {
           });
       adapter = new MediaAdapter(this);
       grid.setAdapter(adapter);
-      dragSelection = new GridDragSelection(grid, (position, selected) ->
-          setSelection(this, position, selected));
+      dragSelection = new GridDragSelection(grid);
       grid.addOnItemTouchListener(dragSelection);
       content.addView(grid, new FrameLayout.LayoutParams(-1, -1));
       emptyScroll = new ScrollView(MainActivity.this);
       emptyScroll.setFillViewport(true);
       empty = Ui.column(MainActivity.this);
       empty.setGravity(Gravity.CENTER);
-      empty.setPadding(d(32), d(28), d(32), d(28));
+      empty.setPadding(d(32), d(16), d(32), d(88));
       emptyScroll.setVerticalScrollBarEnabled(false);
       emptyScroll.addView(empty, new ScrollView.LayoutParams(-1, -1));
       content.addView(emptyScroll, new FrameLayout.LayoutParams(-1, -1));
@@ -1002,12 +1281,22 @@ public final class MainActivity extends Activity {
       }
     }
 
+    boolean canSelect(MediaItem item) {
+      return index == SAVED_TAB || !keys.contains(item.key);
+    }
+
+    void applyGridAppearance() {
+      dragSelection.stop();
+      ((GridLayoutManager) grid.getLayoutManager()).setSpanCount(gridAppearance.columns());
+      adapter.notifyItemRangeChanged(0, items.size(), MediaAdapter.CARD_APPEARANCE);
+    }
+
     void show(List<MediaItem> after) {
       List<MediaItem> before = items;
       Set<String> beforeKeys = keys;
       items = after;
       keys = savedKeys;
-      DiffUtil.calculateDiff(
+      DiffUtil.DiffResult changes = DiffUtil.calculateDiff(
               new DiffUtil.Callback() {
                 @Override
                 public int getOldListSize() {
@@ -1032,8 +1321,15 @@ public final class MainActivity extends Activity {
                       && old.saved == next.saved
                       && beforeKeys.contains(old.key) == keys.contains(next.key);
                 }
-              })
-          .dispatchUpdatesTo(adapter);
+              });
+      if (dragSelection.inProgress()) {
+        boolean positionsChanged = before.size() != after.size();
+        for (int i = 0; !positionsChanged && i < before.size(); i++) {
+          positionsChanged = changes.convertOldPositionToNew(i) != i;
+        }
+        if (positionsChanged) dragSelection.stop();
+      }
+      changes.dispatchUpdatesTo(adapter);
       boolean populated = !items.isEmpty();
       if (populated && grid.getVisibility() != View.VISIBLE) {
         grid.setVisibility(View.VISIBLE);
@@ -1059,6 +1355,7 @@ public final class MainActivity extends Activity {
 
   private final class MediaAdapter extends RecyclerView.Adapter<MediaHolder> {
     static final Object CARD_SELECTION = new Object();
+    static final Object CARD_APPEARANCE = new Object();
     final MediaPage page;
 
     MediaAdapter(MediaPage page) {
@@ -1067,12 +1364,13 @@ public final class MainActivity extends Activity {
 
     @Override
     public MediaHolder onCreateViewHolder(ViewGroup parent, int type) {
-      return new MediaHolder(new FrameLayout(MainActivity.this), parent.getWidth());
+      return new MediaHolder(new MediaCard());
     }
 
     @Override
     public void onBindViewHolder(MediaHolder holder, int position) {
       MediaItem item = page.items.get(position);
+      holder.applyAppearance();
       holder.play.setVisibility(item.video ? View.VISIBLE : View.GONE);
       holder.durationMs = 0;
       holder.duration.setVisibility(View.GONE);
@@ -1092,37 +1390,45 @@ public final class MainActivity extends Activity {
       holder.itemView.setOnClickListener(
           v -> {
             int p = holder.getBindingAdapterPosition();
-            if (p == RecyclerView.NO_POSITION || batchSaving) return;
-            if (selecting && page.index != 2) {
-              setSelection(page, p, !selectedKeys.contains(page.items.get(p).key));
+            if (p == RecyclerView.NO_POSITION || batchBusy()) return;
+            if (selecting) {
+              setSelection(page, p, p, key -> !selectedKeys.contains(key));
             } else {
               open(page.items, p);
             }
           });
-      if (page.index != 2) {
-        holder.itemView.setOnLongClickListener(v -> {
-          int p = holder.getBindingAdapterPosition();
-          if (p == RecyclerView.NO_POSITION || batchSaving || tab != page.index) return false;
-          MediaItem candidate = page.items.get(p);
-          if (page.keys.contains(candidate.key)) return false;
-          enterSelection();
-          boolean selected = !selectedKeys.contains(candidate.key);
-          setSelection(page, p, selected);
-          page.dragSelection.begin(v, selected);
-          return true;
-        });
-      }
+      holder.itemView.setOnLongClickListener(v -> {
+        int p = holder.getBindingAdapterPosition();
+        if (p == RecyclerView.NO_POSITION || batchBusy() || tab != page.index) return false;
+        MediaItem candidate = page.items.get(p);
+        if (!page.canSelect(candidate)) return false;
+        enterSelection();
+        boolean selected = !selectedKeys.contains(candidate.key);
+        setSelection(page, p, p, key -> selected);
+        Set<String> beforeDrag = new HashSet<>(selectedKeys);
+        page.dragSelection.begin(v, (first, last, inRange) ->
+            setSelection(page, first, last, key -> inRange ? selected : beforeDrag.contains(key)));
+        return true;
+      });
+      ViewCompat.replaceAccessibilityAction(holder.itemView,
+          androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK,
+          getString(R.string.select_media), (view, args) -> view.performLongClick());
     }
 
     @Override
     public void onBindViewHolder(MediaHolder holder, int position, List<Object> payloads) {
-      if (payloads.contains(CARD_SELECTION)) updateCard(holder, page.items.get(position), position);
-      else onBindViewHolder(holder, position);
+      if (payloads.contains(CARD_APPEARANCE)) holder.applyAppearance();
+      if (payloads.contains(CARD_SELECTION) || payloads.contains(CARD_APPEARANCE)) {
+        updateCard(holder, page.items.get(position), position);
+      } else {
+        onBindViewHolder(holder, position);
+      }
     }
 
     private void updateCard(MediaHolder holder, MediaItem item, int position) {
       boolean isSaved = item.saved || page.keys.contains(item.key);
-      boolean selected = selecting && !isSaved && selectedKeys.contains(item.key);
+      boolean selected = selecting && ((tab == SAVED_TAB) == (page.index == SAVED_TAB))
+          && page.canSelect(item) && selectedKeys.contains(item.key);
       holder.itemView.setSelected(selected);
       holder.selectionShade.setVisibility(selected ? View.VISIBLE : View.GONE);
       holder.selectionMark.setVisibility(selected ? View.VISIBLE : View.GONE);
@@ -1133,7 +1439,7 @@ public final class MainActivity extends Activity {
       if (isSaved) description += ", " + getString(R.string.already_saved);
       holder.itemView.setContentDescription(description);
       if (selected || (isSaved && page.index != 2)) {
-        GradientDrawable border = Ui.bg(Color.TRANSPARENT, 12, MainActivity.this);
+        GradientDrawable border = Ui.bg(Color.TRANSPARENT, gridAppearance.radius(), MainActivity.this);
         border.setStroke(d(selected ? 3 : 1.5f), colors.accent());
         holder.itemView.setForeground(border);
       } else {
@@ -1153,21 +1459,32 @@ public final class MainActivity extends Activity {
     }
   }
 
+  private final class MediaCard extends FrameLayout {
+    MediaCard() {
+      super(MainActivity.this);
+      setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
+      setClipToOutline(true);
+      setFocusable(true);
+    }
+
+    @Override
+    protected void onMeasure(int widthSpec, int heightSpec) {
+      int width = MeasureSpec.getSize(widthSpec);
+      int height = Math.max(1, Math.round(width * gridAppearance.aspectHeight()));
+      super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
+    }
+  }
+
   private final class MediaHolder extends RecyclerView.ViewHolder {
     final ImageView preview, play, selectionMark;
     final View selectionShade;
     final TextView duration;
+    private GridAppearance appliedAppearance;
     long durationMs;
 
     @android.annotation.SuppressLint("RtlHardcoded")
-    MediaHolder(FrameLayout card, int gridWidth) {
+    MediaHolder(MediaCard card) {
       super(card);
-      int available = gridWidth > 0 ? gridWidth : getResources().getDisplayMetrics().widthPixels;
-      int width = (available - d(18)) / 2;
-      card.setLayoutParams(new RecyclerView.LayoutParams(-1, Math.round(width * 1.18f)));
-      card.setBackground(Ui.bg(colors.card(), 12, MainActivity.this));
-      card.setClipToOutline(true);
-      card.setFocusable(true);
       preview = new ImageView(MainActivity.this);
       preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
       card.addView(preview, new FrameLayout.LayoutParams(-1, -1));
@@ -1199,6 +1516,21 @@ public final class MainActivity extends Activity {
       selectedLp.topMargin = d(9);
       selectedLp.setMarginEnd(d(9));
       card.addView(selectionMark, selectedLp);
+    }
+
+    void applyAppearance() {
+      if (gridAppearance.equals(appliedAppearance)) return;
+      appliedAppearance = gridAppearance;
+      itemView.setBackground(Ui.bg(colors.card(), gridAppearance.radius(), MainActivity.this));
+      int size = d(switch (gridAppearance.columns()) {
+        case 4 -> 36;
+        case 3 -> 44;
+        default -> 54;
+      });
+      FrameLayout.LayoutParams playParams = (FrameLayout.LayoutParams) play.getLayoutParams();
+      playParams.width = playParams.height = size;
+      play.setLayoutParams(playParams);
+      itemView.requestLayout();
     }
   }
 }

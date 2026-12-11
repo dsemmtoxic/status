@@ -7,16 +7,21 @@ import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 
 /** Small, consistent stroke icons. No icon font or network resources. */
 final class Icons extends Drawable {
   private final String name;
+  private final int intrinsicSize;
   private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
 
   Icons(String name, int color) {
+    this(name, color, 24);
+  }
+
+  Icons(String name, int color, int intrinsicSize) {
     this.name = name;
+    this.intrinsicSize = intrinsicSize;
     p.setColor(color);
     p.setStrokeWidth(1.8f);
     p.setStrokeCap(Paint.Cap.ROUND);
@@ -50,10 +55,17 @@ final class Icons extends Drawable {
         line(c, 12, 7, 12, 16);
         line(c, 8.5f, 12.5f, 12, 16, 15.5f, 12.5f);
         break;
-      case "image":
-        c.drawRoundRect(3, 4, 21, 20, 3, 3, p);
-        c.drawCircle(8, 9, 1.3f, p);
-        line(c, 4, 17, 10, 12, 13, 15, 16, 11, 21, 16);
+      case "photos":
+        Path stack = new Path();
+        stack.moveTo(3, 16);
+        stack.lineTo(3, 5.5f);
+        stack.quadTo(3, 3, 5.5f, 3);
+        stack.lineTo(17, 3);
+        c.drawPath(stack, p);
+        c.drawRoundRect(6, 6, 21.5f, 21, 3, 3, p);
+        line(c, 6.6f, 18, 11, 13.4f, 14.4f, 16.7f, 17.8f, 13.5f, 21, 16.6f);
+        p.setStyle(Paint.Style.FILL);
+        c.drawCircle(15.7f, 10.3f, 1.35f, p);
         break;
       case "video":
         c.drawRoundRect(3, 4, 21, 20, 3, 3, p);
@@ -71,36 +83,71 @@ final class Icons extends Drawable {
         line(c, 4, 16, 4, 20, 20, 20, 20, 16);
         break;
       case "saved":
-        line(c, 6, 3, 18, 3, 18, 21, 12, 17, 6, 21, 6, 3);
-        line(c, 9, 9, 11, 11, 15, 7);
+        drawBookmark(c);
+        break;
+      case "profile":
+        p.setStyle(Paint.Style.FILL);
+        c.drawCircle(12, 7.5f, 3.5f, p);
+        c.drawRoundRect(5, 13, 19, 19, 3, 3, p);
+        break;
+      case "add":
+        line(c, 5, 12, 19, 12);
+        line(c, 12, 5, 12, 19);
         break;
       case "check":
         line(c, 5, 12, 10, 17, 19, 7);
-        break;
-      case "select":
-        c.drawRoundRect(6, 6, 21, 21, 3, 3, p);
-        c.drawPath(selectionOutline(), p);
-        line(c, 9.5f, 13.5f, 12.5f, 16.5f, 17.5f, 11.5f);
         break;
       case "refresh":
         c.drawArc(new RectF(4, 4, 20, 20), 45, 285, false, p);
         line(c, 20, 4, 20, 10, 14, 10);
         break;
-      case "chat":
-        Path bubble = new Path();
-        bubble.moveTo(7, 18);
-        bubble.lineTo(3, 21);
-        bubble.lineTo(4, 15);
-        bubble.cubicTo(1, 8, 6, 3, 12, 3);
-        bubble.cubicTo(18, 3, 21, 7, 21, 12);
-        bubble.cubicTo(21, 18, 14, 22, 7, 18);
-        c.drawPath(bubble, p);
-        line(c, 8, 10, 16, 10);
-        line(c, 8, 14, 13, 14);
+      case "new_message":
+        p.setStrokeWidth(1.95f);
+        Path message = new Path();
+        message.moveTo(7, 18);
+        message.lineTo(3.4f, 21);
+        message.lineTo(3.4f, 7.6f);
+        message.quadTo(3.4f, 4, 7, 4);
+        message.lineTo(17, 4);
+        message.quadTo(20.6f, 4, 20.6f, 7.6f);
+        message.lineTo(20.6f, 14.4f);
+        message.quadTo(20.6f, 18, 17, 18);
+        message.close();
+        c.drawPath(message, p);
+        line(c, 9, 11, 15, 11);
+        line(c, 12, 8, 12, 14);
         break;
-      case "rewind":
-      case "forward":
-        drawSkip(c, "rewind".equals(name));
+      case "sliders":
+        line(c, 4, 6, 8, 6);
+        c.drawCircle(10, 6, 2, p);
+        line(c, 12, 6, 20, 6);
+        line(c, 4, 12, 14, 12);
+        c.drawCircle(16, 12, 2, p);
+        line(c, 18, 12, 20, 12);
+        line(c, 4, 18, 8, 18);
+        c.drawCircle(10, 18, 2, p);
+        line(c, 12, 18, 20, 18);
+        break;
+      case "globe":
+        c.drawCircle(12, 12, 9, p);
+        c.drawOval(8, 3, 16, 21, p);
+        line(c, 3, 12, 21, 12);
+        break;
+      case "sources":
+        c.drawRoundRect(3.1f, 4.4f, 14.8f, 12, 2.3f, 2.3f, p);
+        c.drawRoundRect(9.2f, 13, 20.9f, 20.6f, 2.3f, 2.3f, p);
+        line(c, 6, 8.2f, 11.7f, 8.2f);
+        line(c, 12.1f, 16.8f, 17.8f, 16.8f);
+        break;
+      case "help":
+        c.drawCircle(12, 12, 9, p);
+        Path question = new Path();
+        question.moveTo(9.3f, 9.1f);
+        question.cubicTo(9.5f, 5.9f, 15.4f, 6, 15.1f, 9.4f);
+        question.cubicTo(14.9f, 11.5f, 12, 11, 12, 13.4f);
+        c.drawPath(question, p);
+        p.setStyle(Paint.Style.FILL);
+        c.drawCircle(12, 16.6f, 1, p);
         break;
       case "replay":
         c.drawArc(new RectF(4, 4, 20, 20), -140, 305, false, p);
@@ -144,15 +191,7 @@ final class Icons extends Drawable {
         break;
       case "play":
         p.setStyle(Paint.Style.FILL);
-        Path t = new Path();
-        t.moveTo(7, 6);
-        t.quadTo(7, 4.5f, 8.3f, 5.2f);
-        t.lineTo(18.8f, 11);
-        t.quadTo(20.4f, 12, 18.8f, 13);
-        t.lineTo(8.3f, 18.8f);
-        t.quadTo(7, 19.5f, 7, 18);
-        t.close();
-        c.drawPath(t, p);
+        c.drawPath(playTriangle(7, 4.8f, 20, 19.2f), p);
         break;
       case "pause":
         p.setStyle(Paint.Style.FILL);
@@ -204,12 +243,35 @@ final class Icons extends Drawable {
     c.restoreToCount(save);
   }
 
-  private Path selectionOutline() {
+  private void drawBookmark(Canvas c) {
+    Path bookmark = new Path();
+    bookmark.moveTo(7, 3);
+    bookmark.lineTo(17, 3);
+    bookmark.quadTo(19, 3, 19, 5);
+    bookmark.lineTo(19, 20);
+    bookmark.quadTo(19, 21, 18, 20.4f);
+    bookmark.lineTo(12.8f, 17.1f);
+    bookmark.quadTo(12, 16.6f, 11.2f, 17.1f);
+    bookmark.lineTo(6, 20.4f);
+    bookmark.quadTo(5, 21, 5, 20);
+    bookmark.lineTo(5, 5);
+    bookmark.quadTo(5, 3, 7, 3);
+    bookmark.close();
+    c.drawPath(bookmark, p);
+    line(c, 8.7f, 9.9f, 11, 12.1f, 15.4f, 7.8f);
+  }
+
+  private Path playTriangle(float x, float y, float tip, float bottom) {
+    float middle = (y + bottom) / 2;
     Path path = new Path();
-    path.moveTo(3, 16);
-    path.lineTo(3, 6);
-    path.quadTo(3, 3, 6, 3);
-    path.lineTo(16, 3);
+    float radius = (bottom - y) / 9;
+    path.moveTo(x, y + radius);
+    path.quadTo(x, y, x + radius, y + radius * .5f);
+    path.lineTo(tip - radius, middle - radius * .65f);
+    path.quadTo(tip, middle, tip - radius, middle + radius * .65f);
+    path.lineTo(x + radius, bottom - radius * .5f);
+    path.quadTo(x, bottom, x, bottom - radius);
+    path.close();
     return path;
   }
 
@@ -234,28 +296,6 @@ final class Icons extends Drawable {
     c.drawPath(bin, p);
     line(c, 10.2f, 10.5f, 10.6f, 16.9f);
     line(c, 13.8f, 10.5f, 13.4f, 16.9f);
-  }
-
-  private void drawSkip(Canvas c, boolean reverse) {
-    int saved = c.save();
-    if (reverse) c.scale(-1, 1, 12, 12);
-    p.setStrokeWidth(2.15f);
-    c.drawArc(new RectF(3.5f, 5.5f, 20.5f, 22.5f), 1, 278, false, p);
-    p.setStyle(Paint.Style.FILL);
-    Path arrow = new Path();
-    arrow.moveTo(12, 1.2f);
-    arrow.quadTo(11.2f, .7f, 11.2f, 1.8f);
-    arrow.lineTo(11.2f, 9.5f);
-    arrow.quadTo(11.2f, 10.6f, 12, 10);
-    arrow.lineTo(16.8f, 6.1f);
-    arrow.quadTo(17.5f, 5.5f, 16.8f, 4.9f);
-    arrow.close();
-    c.drawPath(arrow, p);
-    c.restoreToCount(saved);
-    p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-    p.setTextAlign(Paint.Align.CENTER);
-    p.setTextSize(7.4f);
-    c.drawText("10", 12, 17.2f, p);
   }
 
   private void drawVolume(Canvas c, boolean muted) {
@@ -304,11 +344,11 @@ final class Icons extends Drawable {
 
   @Override
   public int getIntrinsicWidth() {
-    return 24;
+    return intrinsicSize;
   }
 
   @Override
   public int getIntrinsicHeight() {
-    return 24;
+    return intrinsicSize;
   }
 }

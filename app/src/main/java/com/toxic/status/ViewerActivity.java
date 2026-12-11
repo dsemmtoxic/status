@@ -24,6 +24,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.format.DateFormat;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
@@ -50,8 +51,8 @@ import java.util.Set;
 public final class ViewerActivity extends Activity implements GestureStage.Listener {
   private static final int CANVAS = 0xff0b100e;
   private static final int PLAYER_SURFACE = 0xff080808;
-  private static final int SKIP_SECONDS = 10;
   private static final float[] PLAYBACK_SPEEDS = {.5f, .75f, 1, 1.25f, 1.5f, 2};
+  private static final long CONTROLS_HIDE_DELAY_MS = 4000;
   private static final int TRASH_MEDIA = 202;
   private SaverApp app;
   private Ui.Palette colors, playbackColors;
@@ -72,6 +73,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   private Dialog removalDialog;
   private boolean controls = true, resumed, seeking, saving, sharing, playOnResume = true;
   private boolean zoomed, controlsBeforeZoom, playbackFailed, removing, muted;
+  private boolean touching, speedMenuOpen;
   private String playbackIcon;
   private long restorePosition;
   private float videoAspect = 1, startBrightness, playbackSpeed = 1;
@@ -83,9 +85,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
       };
   private final Runnable hideControls =
       () -> {
-        if (player != null && player.isPlaying() && !seeking && removalDialog == null) {
-          setControls(false);
-        }
+        if (canAutoHideControls()) setControls(false);
       };
   private final Runnable ticker =
       new Runnable() {
@@ -120,6 +120,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
       playOnResume = state.getBoolean("playing", true);
       playbackSpeed = state.getFloat("speed", 1);
       muted = state.getBoolean("muted");
+      controls = state.getBoolean("controls", true);
     }
     build();
     app.io.execute(
@@ -208,7 +209,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     top.addView(headings, new LinearLayout.LayoutParams(0, -2, 1));
     trashButton = Ui.iconButton(
         this, "trash", getString(R.string.move_to_trash), colors.danger(), 0xff39302e);
-    trashButton.setPadding(d(10), d(10), d(10), d(10));
+    trashButton.setPadding(d(8), d(8), d(8), d(8));
     Ui.ripple(trashButton, 0xff39302e, 22);
     trashButton.setVisibility(View.GONE);
     trashButton.setOnClickListener(v -> confirmRemoval());
@@ -265,7 +266,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
         });
     cell.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     icon.setOnClickListener(v -> action.run());
-    icon.setPadding(d(8), d(7), d(8), d(5));
+    icon.setPadding(d(6), d(7), d(6), d(5));
     cell.addView(icon, Ui.lp(this, 36, 36));
     TextView caption = Ui.text(this, getString(label), 12, colors.muted(), true);
     caption.setGravity(Gravity.CENTER);
@@ -309,22 +310,15 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     speed.setOnClickListener(this::showSpeeds);
     transport.addView(speed, new LinearLayout.LayoutParams(0, d(48), 1));
 
-    ImageView rewind = whiteControl("rewind", seekLabel(-SKIP_SECONDS));
-    rewind.setOnClickListener(v -> seek(-SKIP_SECONDS));
-    transport.addView(rewind, Ui.lp(this, 48, 48));
-
     play = whiteControl("pause", getString(R.string.pause_video));
     play.setImageDrawable(new Icons("pause", playbackColors.onAccent()));
     play.setOnClickListener(v -> togglePlaying());
-    play.setPadding(d(17), d(17), d(17), d(17));
+    play.setPadding(d(14), d(14), d(14), d(14));
     Ui.ripple(play, playbackColors.accent(), 29);
     LinearLayout.LayoutParams playLp = Ui.lp(this, 58, 58);
     playLp.setMargins(d(5), 0, d(5), 0);
     transport.addView(play, playLp);
 
-    ImageView forward = whiteControl("forward", seekLabel(SKIP_SECONDS));
-    forward.setOnClickListener(v -> seek(SKIP_SECONDS));
-    transport.addView(forward, Ui.lp(this, 48, 48));
     volume = whiteControl("volume", getString(R.string.mute_video));
     volume.setOnClickListener(v -> {
       muted = !muted;
@@ -362,7 +356,6 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
 
   private ImageView whiteControl(String icon, String description) {
     ImageView button = Ui.iconButton(this, icon, description, Color.WHITE, Color.TRANSPARENT);
-    button.setPadding(d(10), d(10), d(10), d(10));
     Ui.ripple(button, Color.TRANSPARENT, 24);
     return button;
   }
@@ -421,8 +414,12 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
       updateSpeedLabel();
       return true;
     });
+    speedMenuOpen = true;
     app.main.removeCallbacks(hideControls);
-    menu.setOnDismissListener(popup -> autoHide());
+    menu.setOnDismissListener(popup -> {
+      speedMenuOpen = false;
+      autoHide();
+    });
     menu.show();
   }
 
@@ -481,7 +478,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     seek.setProgress(0);
     seek.setSecondaryProgress(0);
     updateSaveButton();
-    setControls(true);
+    setControls(controls);
     if (item.video) {
       videoAspect = hasPoster ? poster.getIntrinsicWidth() / (float) poster.getIntrinsicHeight() : 9f / 16;
       fitVideo();
@@ -506,7 +503,6 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
                   state == Player.STATE_BUFFERING && image.getDrawable() == null
                       ? View.VISIBLE : View.GONE);
               updatePlayback();
-              if (state == Player.STATE_ENDED) setControls(true);
             }
 
             @Override
@@ -514,7 +510,6 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
               if (request != loadGeneration) return;
               stage.setKeepScreenOn(playing);
               updatePlayback();
-              if (playing) autoHide();
             }
 
             @Override
@@ -613,7 +608,6 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     error.setVisibility(View.VISIBLE);
     timeline.setVisibility(View.GONE);
     stage.setKeepScreenOn(false);
-    setControls(true);
   }
 
   private void releasePlayer() {
@@ -636,6 +630,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
       app.main.post(ticker);
     }
     if (!items.isEmpty()) refreshSavedState();
+    autoHide();
   }
 
   private void refreshSavedState() {
@@ -713,6 +708,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   protected void onPause() {
     super.onPause();
     resumed = false;
+    touching = false;
     if (player != null) {
       playOnResume = player.getPlayWhenReady();
       player.pause();
@@ -729,6 +725,7 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
     state.putBoolean("playing", playOnResume);
     state.putFloat("speed", playbackSpeed);
     state.putBoolean("muted", muted);
+    state.putBoolean("controls", controls);
   }
 
   @Override
@@ -751,8 +748,24 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
   }
 
   @Override
+  public boolean dispatchTouchEvent(MotionEvent event) {
+    int action = event.getActionMasked();
+    if (action == MotionEvent.ACTION_DOWN) {
+      touching = true;
+      app.main.removeCallbacks(hideControls);
+    }
+    boolean handled = super.dispatchTouchEvent(event);
+    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+      touching = false;
+      autoHide();
+    }
+    return handled;
+  }
+
+  @Override
   public void navigate(int direction) {
     if (items.isEmpty() || index + direction < 0 || index + direction >= items.size()) return;
+    controlsBeforeZoom = false;
     ImageView neighbor = direction > 0 ? stage.nextPreview : stage.previousPreview;
     Drawable preview = neighbor.getDrawable();
     Drawable.ConstantState state = preview == null ? null : preview.getConstantState();
@@ -802,9 +815,12 @@ public final class ViewerActivity extends Activity implements GestureStage.Liste
 
   private void autoHide() {
     app.main.removeCallbacks(hideControls);
-    if (resumed && player != null && player.isPlaying() && controls && !seeking) {
-      app.main.postDelayed(hideControls, 4000);
-    }
+    if (canAutoHideControls()) app.main.postDelayed(hideControls, CONTROLS_HIDE_DELAY_MS);
+  }
+
+  private boolean canAutoHideControls() {
+    return resumed && controls && current() != null && !touching && !seeking
+        && !speedMenuOpen && removalDialog == null;
   }
 
   @Override

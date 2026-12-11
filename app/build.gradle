@@ -24,8 +24,8 @@ android {
         applicationId 'com.toxic.status'
         minSdk 24
         targetSdk 36
-        versionCode 8
-        versionName '1.7'
+        versionCode 13
+        versionName '1.8.4'
         testInstrumentationRunner 'com.toxic.status.SmokeInstrumentation'
     }
     signingConfigs {
@@ -42,8 +42,8 @@ android {
     buildTypes {
         debug {
             if (providers.gradleProperty('statusTestBuild').isPresent()) {
-                applicationIdSuffix '.teste17'
-                resValue 'string', 'launcher_name', 'Status Download (teste 1.7)'
+                applicationIdSuffix '.teste182'
+                resValue 'string', 'launcher_name', 'Status Download (teste 1.8.4)'
             }
         }
         release {

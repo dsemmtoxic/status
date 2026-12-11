@@ -1,4 +1,6 @@
 <resources>
     <item name="media_pager" type="id" />
     <item type="id" name="theme_button" />
+    <item name="chat_phone" type="id" />
+    <item name="chat_message" type="id" />
 </resources>
